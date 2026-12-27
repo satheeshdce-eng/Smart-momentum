@@ -35,7 +35,6 @@ def get_market_direction():
 def scan_top5():
 
     market = get_market_direction()
-    results = []
 
     if market["direction"] == "NO DATA":
         return {
@@ -45,8 +44,9 @@ def scan_top5():
             "top5": []
         }
 
-    for symbol in WATCHLIST:
+    results = []
 
+    for symbol in WATCHLIST:
         try:
             df = get_history(symbol, "CASH")
 
@@ -54,9 +54,11 @@ def scan_top5():
                 continue
 
             df = df.dropna()
-
             close = df["Close"]
             volume = df["Volume"]
+
+            if len(df) < 25:
+                continue
 
             latest_time = df.index[-1]
             now = datetime.now().astimezone()
@@ -66,20 +68,16 @@ def scan_top5():
 
             age = (now - latest_time).total_seconds() / 60
 
-            # Reject stale market data
             if age < -1 or age > 15:
                 continue
 
             last = df.iloc[-1]
 
-            # Reject invalid or zero-volume candles
             if last["Volume"] <= 0 or last["Close"] <= 0:
                 continue
 
             ema9 = close.ewm(span=9).mean().iloc[-1]
-
-            if len(df) < 4:
-                continue
+            ema21 = close.ewm(span=21).mean().iloc[-1]
 
             momentum = (
                 (close.iloc[-1] / close.iloc[-4]) - 1
@@ -92,11 +90,16 @@ def scan_top5():
 
             volume_ratio = last["Volume"] / avg_volume
 
-            # Bullish momentum filter
-            if momentum <= 0 or last["Close"] <= ema9:
+            if momentum > 0 and last["Close"] > ema9 > ema21:
+                signal = "BUY WATCH"
+
+            elif momentum < 0 and last["Close"] < ema9 < ema21:
+                signal = "SELL WATCH"
+
+            else:
                 continue
 
-            score = momentum * min(volume_ratio, 3)
+            score = abs(momentum) * min(volume_ratio, 3)
 
             results.append({
                 "symbol": symbol,
@@ -104,7 +107,7 @@ def scan_top5():
                 "momentum_percent": round(float(momentum), 2),
                 "volume_ratio": round(float(volume_ratio), 2),
                 "score": round(float(score), 2),
-                "signal": "BUY WATCH"
+                "signal": signal
             })
 
         except Exception:
@@ -115,19 +118,9 @@ def scan_top5():
         reverse=True
     )
 
-    top5 = results[:5]
-
-    if market["direction"] != "BULLISH":
-        return {
-            "status": "no_trade",
-            "reason": "NIFTY is not bullish",
-            "market": market,
-            "top5": []
-        }
-
     return {
-        "status": "success" if top5 else "no_trade",
+        "status": "success" if results else "no_trade",
         "market": market,
         "stocks_scanned": len(WATCHLIST),
-        "top5": top5
+        "top5": results[:5]
     }
