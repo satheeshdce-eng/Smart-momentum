@@ -1,123 +1,133 @@
 
-import os
-from angel_data import get_history as angel_get_history
-from angel_data import WATCHLIST as ANGEL_WATCHLIST
-import threading
-from datetime import datetime, timedelta
-
+from datetime import datetime
 import pandas as pd
-import pyotp
-from SmartApi import SmartConnect
 
-_api = None
-_session_date = None
-_lock = threading.Lock()
-
-WATCHLIST = {= list(ANGEL_WATCHLIST.keys())
-}
-
-NIFTY_TOKEN = "99926000"
+from angel_data import get_history, WATCHLIST
 
 
-def credentials_ready():
-    keys = [
-        "ANGEL_API_KEY",
-        "ANGEL_CLIENT_CODE",
-        "ANGEL_PIN",
-        "ANGEL_TOTP_SECRET"
-    ]
-    return all(os.getenv(k) for k in keys)
+def get_market_direction():
+    try:
+        df = get_history("^NSEI", "NIFTY")
+
+        if df is None or len(df) < 25:
+            return {"direction": "NO DATA"}
+
+        close = df["Close"]
+        ema9 = close.ewm(span=9).mean().iloc[-1]
+        ema21 = close.ewm(span=21).mean().iloc[-1]
+
+        if close.iloc[-1] > ema9 > ema21:
+            direction = "BULLISH"
+        elif close.iloc[-1] < ema9 < ema21:
+            direction = "BEARISH"
+        else:
+            direction = "SIDEWAYS"
+
+        return {
+            "direction": direction,
+            "nifty_close": float(close.iloc[-1])
+        }
+
+    except Exception:
+        return {"direction": "NO DATA"}
 
 
-def angel_login(force=False):
-    global _api, _session_date
+def scan_top5():
 
-    if not credentials_ready():
-        raise RuntimeError("Angel credentials missing")
+    market = get_market_direction()
+    results = []
 
-    today = datetime.now().date()
+    if market["direction"] == "NO DATA":
+        return {
+            "status": "no_trade",
+            "reason": "NIFTY data unavailable",
+            "market": market,
+            "top5": []
+        }
 
-    with _lock:
-        if _api and _session_date == today and not force:
-            return _api
+    for symbol in WATCHLIST:
 
-        api = SmartConnect(
-            api_key=os.environ["ANGEL_API_KEY"]
-        )
+        try:
+            df = get_history(symbol, "CASH")
 
-        otp = pyotp.TOTP(
-            os.environ["ANGEL_TOTP_SECRET"]
-        ).now()
+            if df is None or len(df) < 25:
+                continue
 
-        result = api.generateSession(
-            os.environ["ANGEL_CLIENT_CODE"],
-            os.environ["ANGEL_PIN"],
-            otp
-        )
+            df = df.dropna()
 
-        if not result or not result.get("status"):
-            raise RuntimeError("Angel login failed")
+            close = df["Close"]
+            volume = df["Volume"]
 
-        _api = api
-        _session_date = today
+            latest_time = df.index[-1]
+            now = datetime.now().astimezone()
 
-        return _api
+            if latest_time.tzinfo is not None:
+                now = now.astimezone(latest_time.tzinfo)
 
+            age = (now - latest_time).total_seconds() / 60
 
-def get_history(symbol, market="CASH"):
+            # Reject stale market data
+            if age < -1 or age > 15:
+                continue
 
-    if market == "NIFTY":
-        token = NIFTY_TOKEN
-    else:
-        token = WATCHLIST.get(symbol)
+            last = df.iloc[-1]
 
-    if not token:
-        raise ValueError("Invalid symbol")
+            # Reject invalid or zero-volume candles
+            if last["Volume"] <= 0 or last["Close"] <= 0:
+                continue
 
-    api = angel_login()
+            ema9 = close.ewm(span=9).mean().iloc[-1]
 
-    end = datetime.now()
-    start = end - timedelta(days=5)
+            if len(df) < 4:
+                continue
 
-    params = {
-        "exchange": "NSE",
-        "symboltoken": token,
-        "interval": "FIVE_MINUTE",
-        "fromdate": start.strftime("%Y-%m-%d %H:%M"),
-        "todate": end.strftime("%Y-%m-%d %H:%M")
-    }
+            momentum = (
+                (close.iloc[-1] / close.iloc[-4]) - 1
+            ) * 100
 
-    response = api.getCandleData(params)
+            avg_volume = volume.iloc[-21:-1].mean()
 
-    if not response or not response.get("status"):
-        raise RuntimeError("Angel candle data unavailable")
+            if avg_volume <= 0:
+                continue
 
-    candles = response.get("data") or []
+            volume_ratio = last["Volume"] / avg_volume
 
-    if not candles:
-        return None
+            # Bullish momentum filter
+            if momentum <= 0 or last["Close"] <= ema9:
+                continue
 
-    df = pd.DataFrame(
-        candles,
-        columns=[
-            "Datetime", "Open", "High",
-            "Low", "Close", "Volume"
-        ]
+            score = momentum * min(volume_ratio, 3)
+
+            results.append({
+                "symbol": symbol,
+                "price": round(float(last["Close"]), 2),
+                "momentum_percent": round(float(momentum), 2),
+                "volume_ratio": round(float(volume_ratio), 2),
+                "score": round(float(score), 2),
+                "signal": "BUY WATCH"
+            })
+
+        except Exception:
+            continue
+
+    results.sort(
+        key=lambda x: x["score"],
+        reverse=True
     )
 
-    df["Datetime"] = pd.to_datetime(df["Datetime"])
+    top5 = results[:5]
 
-    df.set_index("Datetime", inplace=True)
+    if market["direction"] != "BULLISH":
+        return {
+            "status": "no_trade",
+            "reason": "NIFTY is not bullish",
+            "market": market,
+            "top5": []
+        }
 
-    return df
-
-
-def angel_status():
     return {
-        "credentials_configured": credentials_ready(),
-        "session_active": (
-            _api is not None
-            and _session_date == datetime.now().date()
-        ),
-        "provider": "Angel One SmartAPI"
+        "status": "success" if top5 else "no_trade",
+        "market": market,
+        "stocks_scanned": len(WATCHLIST),
+        "top5": top5
     }
