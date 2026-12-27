@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 try:
     from angel_data import credentials_ready, angel_status
     ANGEL_MODULE_READY = True
-except Exception:
+    ANGEL_IMPORT_ERROR = None
+except Exception as e:
+    ANGEL_IMPORT_ERROR = str(e)
     ANGEL_MODULE_READY = False
     credentials_ready = None
     angel_status = None
@@ -44,40 +46,36 @@ def signals():
         "message": "Angel One connection pending",
         "signals": []
     }
-   @app.get("/angel/status")
+
+
+# Angel One module status
+@app.get("/angel/status")
 def angel_api_status():
 
     if not ANGEL_MODULE_READY:
         return {
-            "status": "import_error",
+            "status": "error",
             "module_loaded": False,
             "error": ANGEL_IMPORT_ERROR
         }
 
     try:
+        configured = credentials_ready()
+
         return {
-            "status": "module_loaded",
+            "status": (
+                "credentials_configured"
+                if configured
+                else "missing_credentials"
+            ),
             "module_loaded": True,
-            "credentials_configured": credentials_ready(),
+            "credentials_configured": configured,
             "angel_session": angel_status()
         }
 
     except Exception as e:
         return {
-            "status": "status_check_error",
+            "status": "error",
             "module_loaded": True,
             "error": str(e)
-        }     }
-
-    try:
-        return {
-            "status": "ready" if credentials_ready() else "missing_credentials",
-            "credentials_configured": credentials_ready(),
-            "angel_session": angel_status()
-        }
-
-    except Exception:
-        return {
-            "status": "error",
-            "message": "Unable to check Angel One status"
         }
