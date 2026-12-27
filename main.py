@@ -15,7 +15,13 @@ app = FastAPI(
     title="SMART MOMENTUM PRO",
     version="1.0"
 )
-
+@app.get("/debug/version")
+def debug_version():
+    return {
+        "version": "ANGEL_DEBUG_V2",
+        "message": "Updated main.py is running",
+        "time": datetime.now(timezone.utc).isoformat()
+    }
 @app.get("/")
 def home():
     return {
