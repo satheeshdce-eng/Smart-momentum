@@ -6,7 +6,6 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pyotp
 from SmartApi import SmartConnect
-
 _api = None
 _session_date = None
 _lock = threading.Lock()
