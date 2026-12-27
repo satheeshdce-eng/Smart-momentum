@@ -44,15 +44,30 @@ def signals():
         "message": "Angel One connection pending",
         "signals": []
     }
-
-@app.get("/angel/status")
+   @app.get("/angel/status")
 def angel_api_status():
 
     if not ANGEL_MODULE_READY:
         return {
-            "status": "error",
-            "message": "Angel One module could not be loaded"
+            "status": "import_error",
+            "module_loaded": False,
+            "error": ANGEL_IMPORT_ERROR
         }
+
+    try:
+        return {
+            "status": "module_loaded",
+            "module_loaded": True,
+            "credentials_configured": credentials_ready(),
+            "angel_session": angel_status()
+        }
+
+    except Exception as e:
+        return {
+            "status": "status_check_error",
+            "module_loaded": True,
+            "error": str(e)
+        }     }
 
     try:
         return {
