@@ -62,3 +62,48 @@ def angel_login_test():
             "status": "login_failed",
             "message": "Angel One login failed. Check Railway logs for details."
         }
+@app.get("/angel/data-test")
+def angel_data_test():
+
+    results = {}
+
+    tests = [
+        ("RELIANCE", "CASH"),
+        ("^NSEI", "NIFTY")
+    ]
+
+    for symbol, market in tests:
+        try:
+            df = angel_data.get_history(symbol, market)
+
+            if df is None or df.empty:
+                results[symbol] = {
+                    "status": "no_data"
+                }
+                continue
+
+            latest = df.iloc[-1]
+
+            results[symbol] = {
+                "status": "success",
+                "candles_received": len(df),
+                "latest_candle": {
+                    "datetime": str(df.index[-1]),
+                    "open": float(latest["Open"]),
+                    "high": float(latest["High"]),
+                    "low": float(latest["Low"]),
+                    "close": float(latest["Close"]),
+                    "volume": int(latest["Volume"])
+                }
+            }
+
+        except Exception as e:
+            results[symbol] = {
+                "status": "error",
+                "message": str(e)
+            }
+
+    return {
+        "test": "Angel One Market Data",
+        "results": results
+    }
