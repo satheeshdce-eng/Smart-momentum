@@ -1,28 +1,15 @@
-
 from fastapi import FastAPI
 from datetime import datetime, timezone
-import traceback
 
-# Angel One module
-try:
-    import angel_data
-    ANGEL_MODULE_READY = True
-    ANGEL_IMPORT_ERROR = None
-
-except Exception as e:
-    angel_data = None
-    ANGEL_MODULE_READY = False
-    ANGEL_IMPORT_ERROR = str(e)
-
+import angel_data
 
 app = FastAPI(
     title="SMART MOMENTUM PRO",
     description="AI Trading Agent Backend",
-    version="1.2"
+    version="1.3"
 )
 
 
-# Home endpoint
 @app.get("/")
 def home():
     return {
@@ -32,7 +19,6 @@ def home():
     }
 
 
-# Health endpoint
 @app.get("/health")
 def health():
     return {
@@ -41,79 +27,38 @@ def health():
     }
 
 
-# Trading signals endpoint
 @app.get("/signals")
 def signals():
     return {
         "status": "waiting_for_market_data",
-        "message": "Angel One connection pending",
+        "message": "Paper trading only",
         "signals": []
     }
 
 
-# Debug endpoint
-@app.get("/debug/version")
-def debug_version():
+@app.get("/angel/status")
+def angel_api_status():
     return {
-        "version": "ANGEL_DEBUG_V3",
-        "message": "Updated main.py is running",
-        "time": datetime.now(timezone.utc).isoformat()
+        "status": "diagnostic_complete",
+        "module_loaded": True,
+        "credentials_configured": angel_data.credentials_ready(),
+        "angel_session": angel_data.angel_status()
     }
 
 
-# Angel One diagnostic endpoint
-@app.get("/angel/status")
-def angel_api_status():
-
-    if not ANGEL_MODULE_READY:
-        return {
-            "status": "import_error",
-            "module_loaded": False,
-            "error": ANGEL_IMPORT_ERROR
-        }
-
+@app.get("/angel/login-test")
+def angel_login_test():
     try:
-        credentials_function = getattr(
-            angel_data,
-            "credentials_ready",
-            None
-        )
-
-        status_function = getattr(
-            angel_data,
-            "angel_status",
-            None
-        )
-
-        if not callable(credentials_function):
-            return {
-                "status": "function_error",
-                "module_loaded": True,
-                "error": "credentials_ready is not callable",
-                "actual_type": str(type(credentials_function))
-            }
-
-        if not callable(status_function):
-            return {
-                "status": "function_error",
-                "module_loaded": True,
-                "error": "angel_status is not callable",
-                "actual_type": str(type(status_function))
-            }
-
-        configured = credentials_function()
-        session = status_function()
+        api = angel_data.angel_login(force=True)
 
         return {
-            "status": "diagnostic_complete",
-            "module_loaded": True,
-            "credentials_configured": configured,
-            "angel_session": session
+            "status": "login_success",
+            "message": "Angel One login successful",
+            "session_active": True
         }
 
-    except Exception as e:
+    except Exception:
         return {
-            "status": "status_check_error",
-            "module_loaded": True,
-            "error": str(e)
+            "status": "login_failed",
+            "message": "Angel One login failed. Check Railway logs for details."
         }
