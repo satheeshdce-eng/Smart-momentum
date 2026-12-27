@@ -1,5 +1,15 @@
+
 from fastapi import FastAPI
 from datetime import datetime, timezone
+
+# Angel One integration
+try:
+    from angel_data import credentials_ready, angel_status
+    ANGEL_MODULE_READY = True
+except Exception:
+    ANGEL_MODULE_READY = False
+    credentials_ready = None
+    angel_status = None
 
 app = FastAPI(
     title="SMART MOMENTUM PRO",
@@ -28,3 +38,25 @@ def signals():
         "message": "Angel One connection pending",
         "signals": []
     }
+
+@app.get("/angel/status")
+def angel_api_status():
+
+    if not ANGEL_MODULE_READY:
+        return {
+            "status": "error",
+            "message": "Angel One module could not be loaded"
+        }
+
+    try:
+        return {
+            "status": "ready" if credentials_ready() else "missing_credentials",
+            "credentials_configured": credentials_ready(),
+            "angel_session": angel_status()
+        }
+
+    except Exception:
+        return {
+            "status": "error",
+            "message": "Unable to check Angel One status"
+        }
