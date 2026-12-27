@@ -2,14 +2,16 @@ from fastapi import FastAPI
 from datetime import datetime, timezone
 
 import angel_data
+from ai_agent import scan_top5
 
 app = FastAPI(
     title="SMART MOMENTUM PRO",
     description="AI Trading Agent Backend",
-    version="1.3"
+    version="1.4"
 )
 
 
+# Home
 @app.get("/")
 def home():
     return {
@@ -19,6 +21,7 @@ def home():
     }
 
 
+# Health Check
 @app.get("/health")
 def health():
     return {
@@ -27,29 +30,39 @@ def health():
     }
 
 
+# Trading Signals
 @app.get("/signals")
 def signals():
     return {
-        "status": "waiting_for_market_data",
-        "message": "Paper trading only",
+        "status": "paper_trading_ready",
+        "message": "No real orders will be placed",
         "signals": []
     }
 
 
+# Angel One Status
 @app.get("/angel/status")
 def angel_api_status():
-    return {
-        "status": "diagnostic_complete",
-        "module_loaded": True,
-        "credentials_configured": angel_data.credentials_ready(),
-        "angel_session": angel_data.angel_status()
-    }
+    try:
+        return {
+            "status": "diagnostic_complete",
+            "module_loaded": True,
+            "credentials_configured": angel_data.credentials_ready(),
+            "angel_session": angel_data.angel_status()
+        }
+
+    except Exception:
+        return {
+            "status": "error",
+            "message": "Angel One status check failed"
+        }
 
 
+# Angel One Login Test
 @app.get("/angel/login-test")
 def angel_login_test():
     try:
-        api = angel_data.angel_login(force=True)
+        angel_data.angel_login(force=True)
 
         return {
             "status": "login_success",
@@ -60,11 +73,13 @@ def angel_login_test():
     except Exception:
         return {
             "status": "login_failed",
-            "message": "Angel One login failed. Check Railway logs for details."
+            "message": "Check Angel One credentials and Railway logs"
         }
+
+
+# Angel One Market Data Test
 @app.get("/angel/data-test")
 def angel_data_test():
-
     results = {}
 
     tests = [
@@ -77,9 +92,7 @@ def angel_data_test():
             df = angel_data.get_history(symbol, market)
 
             if df is None or df.empty:
-                results[symbol] = {
-                    "status": "no_data"
-                }
+                results[symbol] = {"status": "no_data"}
                 continue
 
             latest = df.iloc[-1]
@@ -97,13 +110,26 @@ def angel_data_test():
                 }
             }
 
-        except Exception as e:
+        except Exception:
             results[symbol] = {
                 "status": "error",
-                "message": str(e)
+                "message": "Market data unavailable"
             }
 
     return {
         "test": "Angel One Market Data",
         "results": results
     }
+
+
+# TOP 5 MOMENTUM SCANNER
+@app.get("/scanner/top5")
+def scanner_top5():
+    try:
+        return scan_top5()
+
+    except Exception:
+        return {
+            "status": "error",
+            "message": "Scanner temporarily unavailable"
+        }
