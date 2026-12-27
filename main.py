@@ -1,5 +1,8 @@
+
 from fastapi import FastAPI
 from datetime import datetime, timezone
+from pathlib import Path
+from fastapi.responses import FileResponse
 
 import angel_data
 from ai_agent import scan_top5
@@ -7,8 +10,12 @@ from ai_agent import scan_top5
 app = FastAPI(
     title="SMART MOMENTUM PRO",
     description="AI Trading Agent Backend",
-    version="1.4"
+    version="1.5"
 )
+
+# Static dashboard location
+BASE_DIR = Path(__file__).resolve().parent
+DASHBOARD_FILE = BASE_DIR / "static" / "index.html"
 
 
 # Home
@@ -17,8 +24,26 @@ def home():
     return {
         "app": "SMART MOMENTUM PRO",
         "status": "running",
+        "version": "1.5",
+        "dashboard": "/dashboard",
         "message": "Trading AI Backend Ready"
     }
+
+
+# Mobile Dashboard
+@app.get("/dashboard")
+def dashboard():
+    if not DASHBOARD_FILE.is_file():
+        return {
+            "status": "error",
+            "message": "Dashboard file not found",
+            "expected_file": "static/index.html"
+        }
+
+    return FileResponse(
+        path=str(DASHBOARD_FILE),
+        media_type="text/html"
+    )
 
 
 # Health Check
@@ -51,10 +76,11 @@ def angel_api_status():
             "angel_session": angel_data.angel_status()
         }
 
-    except Exception:
+    except Exception as e:
         return {
             "status": "error",
-            "message": "Angel One status check failed"
+            "message": "Angel One status check failed",
+            "detail": str(e)
         }
 
 
@@ -70,10 +96,11 @@ def angel_login_test():
             "session_active": True
         }
 
-    except Exception:
+    except Exception as e:
         return {
             "status": "login_failed",
-            "message": "Check Angel One credentials and Railway logs"
+            "message": "Check Angel One credentials and Railway logs",
+            "detail": str(e)
         }
 
 
@@ -92,7 +119,9 @@ def angel_data_test():
             df = angel_data.get_history(symbol, market)
 
             if df is None or df.empty:
-                results[symbol] = {"status": "no_data"}
+                results[symbol] = {
+                    "status": "no_data"
+                }
                 continue
 
             latest = df.iloc[-1]
