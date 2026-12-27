@@ -13,17 +13,7 @@ _api = None
 _session_date = None
 _lock = threading.Lock()
 
-WATCHLIST = {
-    "RELIANCE": "2885",
-    "HDFCBANK": "1333",
-    "ICICIBANK": "4963",
-    "SBIN": "3045",
-    "INFY": "1594",
-    "TCS": "11536",
-    "ITC": "1660",
-    "LT": "11483",
-    "AXISBANK": "5900",
-    "KOTAKBANK": "1922"
+WATCHLIST = {= list(ANGEL_WATCHLIST.keys())
 }
 
 NIFTY_TOKEN = "99926000"
