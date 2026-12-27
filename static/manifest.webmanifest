@@ -1,0 +1,12 @@
+
+{
+  "name": "SMART MOMENTUM PRO",
+  "short_name": "SMART MOMENTUM",
+  "description": "NSE Top 5 Momentum Scanner",
+  "start_url": "/dashboard",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#080d18",
+  "theme_color": "#080d18"
+}
