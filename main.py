@@ -54,28 +54,29 @@ def angel_api_status():
 
     if not ANGEL_MODULE_READY:
         return {
-            "status": "error",
-            "module_loaded": False,
+            "status": "import_error",
             "error": ANGEL_IMPORT_ERROR
         }
 
     try:
         configured = credentials_ready()
-
-        return {
-            "status": (
-                "credentials_configured"
-                if configured
-                else "missing_credentials"
-            ),
-            "module_loaded": True,
-            "credentials_configured": configured,
-            "angel_session": angel_status()
-        }
-
     except Exception as e:
         return {
-            "status": "error",
-            "module_loaded": True,
+            "status": "credentials_check_failed",
             "error": str(e)
         }
+
+    try:
+        session = angel_status()
+    except Exception as e:
+        return {
+            "status": "angel_status_failed",
+            "error": str(e)
+        }
+
+    return {
+        "status": "diagnostic_complete",
+        "module_loaded": True,
+        "credentials_configured": configured,
+        "angel_session": session
+    }
