@@ -1,0 +1,110 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#080d18">
+<title>SMART MOMENTUM PRO</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;background:#080d18;color:#fff;
+ font-family:Arial,sans-serif;padding:20px;
+}
+h1{color:#22d3a5;font-size:25px}
+.card{
+ background:#131e30;padding:18px;
+ border-radius:14px;margin:14px 0;
+}
+button{
+ width:100%;padding:17px;border:0;
+ border-radius:12px;background:#13c995;
+ color:#07130f;font-size:18px;font-weight:bold;
+}
+button:disabled{opacity:.5}
+.stock{
+ background:#1b2940;padding:13px;
+ margin:9px 0;border-radius:10px;
+}
+.green{color:#22d3a5}
+.red{color:#ff6868}
+.small{color:#a9b7cc;font-size:13px}
+</style>
+</head>
+<body>
+
+<h1>SMART MOMENTUM PRO</h1>
+<p class="small">AI MOMENTUM SCANNER | NSE CASH</p>
+
+<div class="card">
+ <p>MARKET STATUS</p>
+ <h2 id="market">WAITING</h2>
+ <p id="count">10 STOCKS WATCHLIST</p>
+</div>
+
+<button id="scan" onclick="scanStocks()">
+ START SCANNING
+</button>
+
+<div class="card">
+ <h3>TOP 5 MOMENTUM STOCKS</h3>
+ <div id="results">Press START SCANNING</div>
+</div>
+
+<p class="small" id="updated">Not scanned yet</p>
+
+<script>
+const API = "https://smart-momentum-production-0c942ebd.up.railway.app";
+
+async function scanStocks(){
+ const btn=document.getElementById("scan");
+ const output=document.getElementById("results");
+ btn.disabled=true;
+ btn.innerText="SCANNING...";
+ output.innerText="Please wait...";
+
+ try{
+  const response=await fetch(API+"/scanner/top5");
+  if(!response.ok) throw new Error("API error");
+  const data=await response.json();
+
+  document.getElementById("market").innerText=
+   data.market?.direction || "UNKNOWN";
+
+  document.getElementById("count").innerText=
+   (data.stocks_scanned ?? 0)+" STOCKS SCANNED";
+
+  output.innerHTML="";
+
+  if(!data.top5 || data.top5.length===0){
+   output.innerText="NO TRADE – No valid momentum signals";
+  }else{
+   data.top5.forEach((s,i)=>{
+    const div=document.createElement("div");
+    div.className="stock";
+    const title=document.createElement("b");
+    title.textContent=(i+1)+". "+s.symbol;
+    const price=document.createElement("p");
+    price.textContent="Price: ₹"+s.price;
+    const signal=document.createElement("p");
+    signal.textContent=s.signal+" | Momentum: "+s.momentum_percent+"%";
+    signal.className=s.signal.includes("BUY")?"green":"red";
+    div.append(title,price,signal);
+    output.appendChild(div);
+   });
+  }
+
+  document.getElementById("updated").innerText=
+   "Last scanned: "+new Date().toLocaleString();
+
+ }catch(e){
+  output.innerText="Connection error. Please retry.";
+ }finally{
+  btn.disabled=false;
+  btn.innerText="START SCANNING";
+ }
+}
+</script>
+</body>
+</html>
