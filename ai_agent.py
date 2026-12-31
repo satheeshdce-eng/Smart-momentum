@@ -10,7 +10,12 @@ from angel_data import get_history, WATCHLIST
 IST = ZoneInfo("Asia/Kolkata")
 
 
+# =====================================
+# RSI CALCULATION
+# =====================================
+
 def calculate_rsi(close, period=14):
+
     delta = close.diff()
 
     gain = delta.clip(lower=0)
@@ -33,9 +38,42 @@ def calculate_rsi(close, period=14):
     return rsi.fillna(50)
 
 
+# =====================================
+# ATR CALCULATION
+# =====================================
+
+def calculate_atr(df, period=14):
+
+    high = df["High"]
+    low = df["Low"]
+    close = df["Close"]
+
+    previous_close = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs()
+    ], axis=1).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1 / period,
+        adjust=False
+    ).mean()
+
+    return float(atr.iloc[-1])
+
+
+# =====================================
+# VWAP CALCULATION
+# =====================================
+
 def calculate_vwap(df):
+
     typical_price = (
-        df["High"] + df["Low"] + df["Close"]
+        df["High"] +
+        df["Low"] +
+        df["Close"]
     ) / 3
 
     volume = df["Volume"]
@@ -45,15 +83,22 @@ def calculate_vwap(df):
     if total_volume <= 0:
         return None
 
-    return (
+    vwap = (
         (typical_price * volume).sum()
         / total_volume
     )
 
+    return float(vwap)
+
+
+# =====================================
+# NIFTY MARKET DIRECTION
+# =====================================
 
 def get_market_direction():
 
     try:
+
         df = get_history("^NSEI", "NIFTY")
 
         if df is None or len(df) < 25:
@@ -64,11 +109,13 @@ def get_market_direction():
         close = df["Close"]
 
         ema9 = close.ewm(
-            span=9, adjust=False
+            span=9,
+            adjust=False
         ).mean().iloc[-1]
 
         ema21 = close.ewm(
-            span=21, adjust=False
+            span=21,
+            adjust=False
         ).mean().iloc[-1]
 
         last = float(close.iloc[-1])
@@ -96,6 +143,10 @@ def get_market_direction():
             "error": str(e)
         }
 
+
+# =====================================
+# AI MOMENTUM SCANNER V3
+# =====================================
 
 def scan_top5():
 
@@ -155,7 +206,7 @@ def scan_top5():
                 diagnostics["insufficient_candles"] += 1
                 continue
 
-            # Latest candle freshness check
+            # Latest candle time validation
 
             latest_time = pd.Timestamp(df.index[-1])
 
@@ -188,7 +239,7 @@ def scan_top5():
                 diagnostics["invalid_volume"] += 1
                 continue
 
-            # EMA
+            # EMA 9 and EMA 21
 
             ema9_series = close.ewm(
                 span=9,
@@ -200,19 +251,28 @@ def scan_top5():
                 adjust=False
             ).mean()
 
-            ema9 = ema9_series.iloc[-1]
-            ema21 = ema21_series.iloc[-1]
+            ema9 = float(ema9_series.iloc[-1])
+            ema21 = float(ema21_series.iloc[-1])
 
             # RSI
 
-            rsi = calculate_rsi(close).iloc[-1]
+            rsi = float(
+                calculate_rsi(close).iloc[-1]
+            )
 
             # VWAP
 
             vwap = calculate_vwap(df)
 
             if vwap is None:
+                diagnostics["indicator_failed"] += 1
+                continue
 
+            # ATR
+
+            atr = calculate_atr(df)
+
+            if pd.isna(atr) or atr <= 0:
                 diagnostics["indicator_failed"] += 1
                 continue
 
@@ -231,21 +291,35 @@ def scan_top5():
                 diagnostics["invalid_volume"] += 1
                 continue
 
-            volume_ratio = last["Volume"] / avg_volume
+            volume_ratio = (
+                float(last["Volume"]) / float(avg_volume)
+            )
 
-            # BUY conditions
+            # BUY confirmation
 
-            trend_ok = close.iloc[-1] > ema9 > ema21
+            trend_ok = (
+                close.iloc[-1] > ema9 > ema21
+            )
 
-            vwap_ok = close.iloc[-1] > vwap
+            vwap_ok = (
+                close.iloc[-1] > vwap
+            )
 
-            rsi_ok = 50 <= rsi <= 75
+            rsi_ok = (
+                50 <= rsi <= 75
+            )
 
-            momentum_ok = momentum > 0
+            momentum_ok = (
+                momentum > 0
+            )
 
-            volume_ok = volume_ratio >= 1.2
+            volume_ok = (
+                volume_ratio >= 1.2
+            )
 
-            market_ok = market["direction"] == "BULLISH"
+            market_ok = (
+                market["direction"] == "BULLISH"
+            )
 
             if not market_ok:
 
@@ -263,6 +337,22 @@ def scan_top5():
                 diagnostics["conditions_not_met"] += 1
                 continue
 
+            # =================================
+            # ENTRY / STOP LOSS / TARGET
+            # =================================
+
+            entry = float(last["Close"])
+
+            stop_loss = entry - (1.5 * atr)
+
+            target = entry + (3.0 * atr)
+
+            risk = entry - stop_loss
+
+            reward = target - entry
+
+            risk_reward = reward / risk
+
             # Signal score
 
             score = (
@@ -275,9 +365,21 @@ def scan_top5():
 
                 "symbol": symbol,
 
-                "price": round(
-                    float(last["Close"]), 2
+                "signal": "BUY WATCH",
+
+                "entry": round(entry, 2),
+
+                "stop_loss": round(stop_loss, 2),
+
+                "target": round(target, 2),
+
+                "risk_reward": round(
+                    risk_reward, 2
                 ),
+
+                "atr": round(atr, 2),
+
+                "price": round(entry, 2),
 
                 "momentum_percent": round(
                     float(momentum), 2
@@ -287,17 +389,15 @@ def scan_top5():
                     float(volume_ratio), 2
                 ),
 
-                "ema9": round(float(ema9), 2),
+                "ema9": round(ema9, 2),
 
-                "ema21": round(float(ema21), 2),
+                "ema21": round(ema21, 2),
 
-                "vwap": round(float(vwap), 2),
+                "vwap": round(vwap, 2),
 
-                "rsi": round(float(rsi), 2),
+                "rsi": round(rsi, 2),
 
-                "score": round(float(score), 2),
-
-                "signal": "BUY WATCH"
+                "score": round(float(score), 2)
 
             })
 
@@ -307,6 +407,8 @@ def scan_top5():
 
             diagnostics["indicator_failed"] += 1
             continue
+
+    # Highest score first
 
     results.sort(
         key=lambda x: x["score"],
@@ -319,7 +421,7 @@ def scan_top5():
 
         "status": "success" if top5 else "no_trade",
 
-        "strategy": "SMART MOMENTUM PRO V2",
+        "strategy": "SMART MOMENTUM PRO V3",
 
         "market": market,
 
