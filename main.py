@@ -1,22 +1,29 @@
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 from pathlib import Path
+
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 import angel_data
+import paper_trading
+
 from ai_agent import scan_top5
 
 
 app = FastAPI(
     title="SMART MOMENTUM PRO",
-    description="AI Trading Agent Backend",
-    version="1.7"
+    description="AI Trading Agent Backend - Paper Trading",
+    version="2.0"
 )
 
 
+# =====================================
 # FILE PATHS
+# =====================================
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
@@ -25,8 +32,17 @@ MANIFEST_FILE = STATIC_DIR / "manifest.webmanifest"
 SW_FILE = STATIC_DIR / "sw.js"
 
 
+# =====================================
+# DATABASE INITIALIZATION
+# =====================================
+
+paper_trading.init_db()
+
+
+# =====================================
 # STATIC FILES
-# App icons and other static assets
+# =====================================
+
 app.mount(
     "/static",
     StaticFiles(directory=str(STATIC_DIR)),
@@ -34,23 +50,47 @@ app.mount(
 )
 
 
+# =====================================
+# REQUEST MODELS
+# =====================================
+
+class PaperBuyRequest(BaseModel):
+
+    symbol: str = Field(min_length=1, max_length=30)
+
+
+class PaperSellRequest(BaseModel):
+
+    symbol: str = Field(min_length=1, max_length=30)
+
+    exit_price: float = Field(gt=0)
+
+
+# =====================================
 # HOME
+# =====================================
+
 @app.get("/")
 def home():
+
     return {
         "app": "SMART MOMENTUM PRO",
         "status": "running",
-        "version": "1.7",
+        "version": "2.0",
         "dashboard": "/dashboard",
-        "message": "Trading AI Backend Ready"
+        "message": "AI Trading Agent Paper Trading Ready"
     }
 
 
+# =====================================
 # MOBILE DASHBOARD
+# =====================================
+
 @app.get("/dashboard")
 def dashboard():
 
     if not DASHBOARD_FILE.is_file():
+
         return {
             "status": "error",
             "message": "Dashboard file not found"
@@ -62,11 +102,15 @@ def dashboard():
     )
 
 
+# =====================================
 # PWA MANIFEST
+# =====================================
+
 @app.get("/manifest.webmanifest")
 def manifest():
 
     if not MANIFEST_FILE.is_file():
+
         return {
             "status": "error",
             "message": "Manifest file not found"
@@ -78,11 +122,15 @@ def manifest():
     )
 
 
-# PWA SERVICE WORKER
+# =====================================
+# SERVICE WORKER
+# =====================================
+
 @app.get("/sw.js")
 def service_worker():
 
     if not SW_FILE.is_file():
+
         return {
             "status": "error",
             "message": "Service worker file not found"
@@ -98,7 +146,10 @@ def service_worker():
     )
 
 
-# HEALTH CHECK
+# =====================================
+# HEALTH
+# =====================================
+
 @app.get("/health")
 def health():
 
@@ -108,22 +159,42 @@ def health():
     }
 
 
+# =====================================
 # SIGNALS
+# =====================================
+
 @app.get("/signals")
 def signals():
 
-    return {
-        "status": "paper_trading_ready",
-        "message": "No real orders will be placed",
-        "signals": []
-    }
+    try:
+
+        result = scan_top5()
+
+        return {
+            "status": "paper_trading_ready",
+            "message": "No real orders will be placed",
+            "scanner": result,
+            "signals": result.get("top5", [])
+        }
+
+    except Exception as e:
+
+        return {
+            "status": "error",
+            "message": "Signal generation failed",
+            "detail": str(e)
+        }
 
 
+# =====================================
 # ANGEL ONE STATUS
+# =====================================
+
 @app.get("/angel/status")
 def angel_api_status():
 
     try:
+
         return {
             "status": "diagnostic_complete",
             "module_loaded": True,
@@ -132,6 +203,7 @@ def angel_api_status():
         }
 
     except Exception as e:
+
         return {
             "status": "error",
             "message": "Angel One status check failed",
@@ -139,12 +211,15 @@ def angel_api_status():
         }
 
 
+# =====================================
 # ANGEL ONE LOGIN TEST
-@app.get("/angel/login-test")
+# =====================================
 
+@app.get("/angel/login-test")
 def angel_login_test():
 
     try:
+
         angel_data.angel_login(force=True)
 
         return {
@@ -154,6 +229,7 @@ def angel_login_test():
         }
 
     except Exception as e:
+
         return {
             "status": "login_failed",
             "message": "Check Angel One credentials and Railway logs",
@@ -161,9 +237,11 @@ def angel_login_test():
         }
 
 
+# =====================================
 # ANGEL ONE DATA TEST
-@app.get("/angel/data-test")
+# =====================================
 
+@app.get("/angel/data-test")
 def angel_data_test():
 
     results = {}
@@ -176,12 +254,15 @@ def angel_data_test():
     for symbol, market in tests:
 
         try:
+
             df = angel_data.get_history(symbol, market)
 
             if df is None or df.empty:
+
                 results[symbol] = {
                     "status": "no_data"
                 }
+
                 continue
 
             latest = df.iloc[-1]
@@ -200,6 +281,7 @@ def angel_data_test():
             }
 
         except Exception as e:
+
             results[symbol] = {
                 "status": "error",
                 "message": str(e)
@@ -211,17 +293,21 @@ def angel_data_test():
     }
 
 
+# =====================================
 # TOP 5 MOMENTUM SCANNER
-@app.get("/scanner/top5")
+# =====================================
 
+@app.get("/scanner/top5")
 def scanner_top5():
 
     try:
+
         result = scan_top5()
 
         if isinstance(result, dict):
 
             if isinstance(result.get("top5"), list):
+
                 result["top5"] = result["top5"][:5]
 
         return result
@@ -233,3 +319,140 @@ def scanner_top5():
             "message": "Scanner temporarily unavailable",
             "detail": str(e)
         }
+
+
+# =====================================
+# PAPER TRADING STATUS
+# =====================================
+
+@app.get("/paper/status")
+def paper_status():
+
+    return {
+        "app": "SMART MOMENTUM PRO",
+        "mode": "PAPER_ONLY",
+        "risk_settings": {
+            "daily_max_loss": 500,
+            "risk_per_trade": 100,
+            "max_open_trades": 2,
+            "max_daily_trades": 5
+        },
+        "daily_summary": paper_trading.daily_summary(),
+        "open_trades": paper_trading.get_open_trades()
+    }
+
+
+# =====================================
+# PAPER BUY
+# =====================================
+
+@app.post("/paper/buy")
+def paper_buy(request: PaperBuyRequest):
+
+    try:
+
+        # BUY only a current valid scanner signal
+
+        result = scan_top5()
+
+        if not isinstance(result, dict):
+
+            raise ValueError("Scanner result unavailable")
+
+        signals = result.get("top5", [])
+
+        selected = next(
+            (
+                item for item in signals
+                if item.get("symbol", "").upper()
+                == request.symbol.upper()
+                and item.get("signal") == "BUY WATCH"
+            ),
+            None
+        )
+
+        if selected is None:
+
+            raise ValueError(
+                "No valid BUY WATCH signal for this symbol"
+            )
+
+        trade = paper_trading.open_paper_trade(
+            symbol=selected["symbol"],
+            entry_price=selected["entry"],
+            stop_loss=selected["stop_loss"],
+            target=selected["target"]
+        )
+
+        return trade
+
+    except ValueError as e:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
+
+
+# =====================================
+# PAPER SELL
+# =====================================
+
+@app.post("/paper/sell")
+def paper_sell(request: PaperSellRequest):
+
+    try:
+
+        result = paper_trading.close_paper_trade(
+            symbol=request.symbol,
+            exit_price=request.exit_price
+        )
+
+        return result
+
+    except ValueError as e:
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception as e:
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
+
+
+# =====================================
+# PAPER TRADE HISTORY
+# =====================================
+
+@app.get("/paper/trades")
+def paper_trades():
+
+    return {
+        "mode": "PAPER_ONLY",
+        "trades": paper_trading.get_trade_history()
+    }
+
+
+# =====================================
+# PAPER DAILY P&L
+# =====================================
+
+@app.get("/paper/pnl")
+def paper_pnl():
+
+    return {
+        "mode": "PAPER_ONLY",
+        "summary": paper_trading.daily_summary()
+    }
