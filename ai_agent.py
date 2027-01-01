@@ -1,5 +1,5 @@
 
-from datetime import datetime
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -8,6 +8,101 @@ from angel_data import get_history, WATCHLIST
 
 
 IST = ZoneInfo("Asia/Kolkata")
+
+# =====================================
+# CONFIGURATION
+# =====================================
+
+MARKET_OPEN = time(9, 15)
+MARKET_CLOSE = time(15, 30)
+
+MAX_CANDLE_AGE_MINUTES = 15
+MAX_FUTURE_CANDLE_MINUTES = 2
+
+MAX_STOCKS = 5
+
+
+# =====================================
+# MARKET SESSION DETECTION
+# =====================================
+
+def get_market_session():
+
+    now = datetime.now(IST)
+
+    current_time = now.time()
+
+    if now.weekday() >= 5:
+
+        status = "WEEKEND"
+        is_open = False
+
+    elif current_time < MARKET_OPEN:
+
+        status = "PRE_MARKET"
+        is_open = False
+
+    elif current_time <= MARKET_CLOSE:
+
+        status = "MARKET_SESSION"
+        is_open = True
+
+    else:
+
+        status = "MARKET_CLOSED"
+        is_open = False
+
+    return {
+        "status": status,
+        "is_open": is_open,
+        "date": now.strftime("%Y-%m-%d"),
+        "time_ist": now.strftime("%H:%M:%S"),
+        "timezone": "Asia/Kolkata"
+    }
+
+
+# =====================================
+# CANDLE FRESHNESS VALIDATION
+# =====================================
+
+def get_candle_age(df):
+
+    if df is None or df.empty:
+        return None
+
+    latest_time = pd.Timestamp(df.index[-1])
+
+    if latest_time.tzinfo is None:
+
+        latest_time = latest_time.tz_localize(IST)
+
+    else:
+
+        latest_time = latest_time.tz_convert(IST)
+
+    now = pd.Timestamp.now(tz=IST)
+
+    age = (
+        now - latest_time
+    ).total_seconds() / 60
+
+    return round(float(age), 2)
+
+
+def is_fresh_data(df):
+
+    age = get_candle_age(df)
+
+    if age is None:
+        return False
+
+    if age < -MAX_FUTURE_CANDLE_MINUTES:
+        return False
+
+    if age > MAX_CANDLE_AGE_MINUTES:
+        return False
+
+    return True
 
 
 # =====================================
@@ -19,6 +114,7 @@ def calculate_rsi(close, period=14):
     delta = close.diff()
 
     gain = delta.clip(lower=0)
+
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
@@ -31,7 +127,9 @@ def calculate_rsi(close, period=14):
         adjust=False
     ).mean()
 
-    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rs = avg_gain / avg_loss.replace(
+        0, float("nan")
+    )
 
     rsi = 100 - (100 / (1 + rs))
 
@@ -45,7 +143,9 @@ def calculate_rsi(close, period=14):
 def calculate_atr(df, period=14):
 
     high = df["High"]
+
     low = df["Low"]
+
     close = df["Close"]
 
     previous_close = close.shift(1)
@@ -101,10 +201,22 @@ def get_market_direction():
 
         df = get_history("^NSEI", "NIFTY")
 
-        if df is None or len(df) < 25:
-            return {"direction": "NO DATA"}
+        if df is None or len(df) < 30:
+
+            return {
+                "direction": "NO DATA",
+                "reason": "Insufficient NIFTY candles"
+            }
 
         df = df.dropna()
+
+        if not is_fresh_data(df):
+
+            return {
+                "direction": "NO DATA",
+                "reason": "NIFTY candle is stale",
+                "candle_age_minutes": get_candle_age(df)
+            }
 
         close = df["Close"]
 
@@ -121,19 +233,23 @@ def get_market_direction():
         last = float(close.iloc[-1])
 
         if last > ema9 > ema21:
+
             direction = "BULLISH"
 
         elif last < ema9 < ema21:
+
             direction = "BEARISH"
 
         else:
+
             direction = "SIDEWAYS"
 
         return {
             "direction": direction,
             "nifty_close": round(last, 2),
             "ema9": round(float(ema9), 2),
-            "ema21": round(float(ema21), 2)
+            "ema21": round(float(ema21), 2),
+            "candle_age_minutes": get_candle_age(df)
         }
 
     except Exception as e:
@@ -145,10 +261,32 @@ def get_market_direction():
 
 
 # =====================================
-# AI MOMENTUM SCANNER V3
+# AI MOMENTUM SCANNER V4
 # =====================================
 
 def scan_top5():
+
+    session = get_market_session()
+
+    # =================================
+    # MARKET CLOSED PROTECTION
+    # =================================
+
+    if not session["is_open"]:
+
+        return {
+            "status": "market_closed",
+            "strategy": "SMART MOMENTUM PRO V4",
+            "reason": "NSE market session is not active",
+            "market_session": session,
+            "stocks_scanned": 0,
+            "valid_signals": 0,
+            "top5": []
+        }
+
+    # =================================
+    # NIFTY DIRECTION
+    # =================================
 
     market = get_market_direction()
 
@@ -156,24 +294,41 @@ def scan_top5():
 
         return {
             "status": "no_trade",
-            "reason": "NIFTY data unavailable",
+            "reason": "NIFTY live data unavailable or stale",
+            "strategy": "SMART MOMENTUM PRO V4",
+            "market_session": session,
             "market": market,
+            "stocks_scanned": 0,
+            "valid_signals": 0,
             "top5": []
         }
 
     results = []
 
     diagnostics = {
+
         "total_stocks": len(WATCHLIST),
+
         "data_unavailable": 0,
+
         "insufficient_candles": 0,
+
         "stale_data": 0,
+
         "invalid_volume": 0,
+
         "indicator_failed": 0,
+
         "market_not_bullish": 0,
+
         "conditions_not_met": 0,
+
         "valid_buy_signals": 0
     }
+
+    # =================================
+    # STOCK SCANNING
+    # =================================
 
     for symbol in WATCHLIST:
 
@@ -194,7 +349,10 @@ def scan_top5():
                 "Volume"
             ]
 
-            if not all(c in df.columns for c in required):
+            if not all(
+                column in df.columns
+                for column in required
+            ):
 
                 diagnostics["data_unavailable"] += 1
                 continue
@@ -206,40 +364,30 @@ def scan_top5():
                 diagnostics["insufficient_candles"] += 1
                 continue
 
-            # Latest candle time validation
+            # Live candle validation
 
-            latest_time = pd.Timestamp(df.index[-1])
-
-            if latest_time.tzinfo is None:
-
-                latest_time = latest_time.tz_localize(IST)
-
-            else:
-
-                latest_time = latest_time.tz_convert(IST)
-
-            now = pd.Timestamp.now(tz=IST)
-
-            age = (
-                now - latest_time
-            ).total_seconds() / 60
-
-            if age < -1 or age > 15:
+            if not is_fresh_data(df):
 
                 diagnostics["stale_data"] += 1
                 continue
 
             close = df["Close"]
+
             volume = df["Volume"]
 
             last = df.iloc[-1]
 
-            if last["Close"] <= 0 or last["Volume"] <= 0:
+            if last["Close"] <= 0:
 
                 diagnostics["invalid_volume"] += 1
                 continue
 
-            # EMA 9 and EMA 21
+            if last["Volume"] <= 0:
+
+                diagnostics["invalid_volume"] += 1
+                continue
+
+            # EMA 9 / EMA 21
 
             ema9_series = close.ewm(
                 span=9,
@@ -252,6 +400,7 @@ def scan_top5():
             ).mean()
 
             ema9 = float(ema9_series.iloc[-1])
+
             ema21 = float(ema21_series.iloc[-1])
 
             # RSI
@@ -265,6 +414,7 @@ def scan_top5():
             vwap = calculate_vwap(df)
 
             if vwap is None:
+
                 diagnostics["indicator_failed"] += 1
                 continue
 
@@ -273,6 +423,7 @@ def scan_top5():
             atr = calculate_atr(df)
 
             if pd.isna(atr) or atr <= 0:
+
                 diagnostics["indicator_failed"] += 1
                 continue
 
@@ -292,10 +443,13 @@ def scan_top5():
                 continue
 
             volume_ratio = (
-                float(last["Volume"]) / float(avg_volume)
+                float(last["Volume"]) /
+                float(avg_volume)
             )
 
-            # BUY confirmation
+            # =================================
+            # BUY CONDITIONS
+            # =================================
 
             trend_ok = (
                 close.iloc[-1] > ema9 > ema21
@@ -338,7 +492,7 @@ def scan_top5():
                 continue
 
             # =================================
-            # ENTRY / STOP LOSS / TARGET
+            # ENTRY / SL / TARGET
             # =================================
 
             entry = float(last["Close"])
@@ -353,7 +507,9 @@ def scan_top5():
 
             risk_reward = reward / risk
 
-            # Signal score
+            # =================================
+            # SIGNAL SCORE
+            # =================================
 
             score = (
                 momentum * 2
@@ -408,20 +564,24 @@ def scan_top5():
             diagnostics["indicator_failed"] += 1
             continue
 
-    # Highest score first
+    # =================================
+    # TOP 5 RANKING
+    # =================================
 
     results.sort(
         key=lambda x: x["score"],
         reverse=True
     )
 
-    top5 = results[:5]
+    top5 = results[:MAX_STOCKS]
 
     return {
 
         "status": "success" if top5 else "no_trade",
 
-        "strategy": "SMART MOMENTUM PRO V3",
+        "strategy": "SMART MOMENTUM PRO V4",
+
+        "market_session": session,
 
         "market": market,
 
