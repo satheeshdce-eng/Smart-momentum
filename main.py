@@ -13,10 +13,14 @@ import paper_trading
 from ai_agent import scan_top5
 
 
+# =====================================
+# APPLICATION
+# =====================================
+
 app = FastAPI(
     title="SMART MOMENTUM PRO",
-    description="AI Trading Agent Backend - Paper Trading",
-    version="2.0"
+    description="AI Trading Agent - Paper Trading",
+    version="2.1"
 )
 
 
@@ -55,14 +59,11 @@ app.mount(
 # =====================================
 
 class PaperBuyRequest(BaseModel):
-
     symbol: str = Field(min_length=1, max_length=30)
 
 
 class PaperSellRequest(BaseModel):
-
     symbol: str = Field(min_length=1, max_length=30)
-
     exit_price: float = Field(gt=0)
 
 
@@ -76,9 +77,9 @@ def home():
     return {
         "app": "SMART MOMENTUM PRO",
         "status": "running",
-        "version": "2.0",
+        "version": "2.1",
         "dashboard": "/dashboard",
-        "message": "AI Trading Agent Paper Trading Ready"
+        "message": "Live LTP Test API Ready"
     }
 
 
@@ -90,7 +91,6 @@ def home():
 def dashboard():
 
     if not DASHBOARD_FILE.is_file():
-
         return {
             "status": "error",
             "message": "Dashboard file not found"
@@ -110,7 +110,6 @@ def dashboard():
 def manifest():
 
     if not MANIFEST_FILE.is_file():
-
         return {
             "status": "error",
             "message": "Manifest file not found"
@@ -130,7 +129,6 @@ def manifest():
 def service_worker():
 
     if not SW_FILE.is_file():
-
         return {
             "status": "error",
             "message": "Service worker file not found"
@@ -255,7 +253,10 @@ def angel_data_test():
 
         try:
 
-            df = angel_data.get_history(symbol, market)
+            df = angel_data.get_history(
+                symbol,
+                market
+            )
 
             if df is None or df.empty:
 
@@ -294,6 +295,48 @@ def angel_data_test():
 
 
 # =====================================
+# ANGEL ONE LIVE LTP TEST
+# =====================================
+
+@app.get("/angel/ltp-test")
+def angel_ltp_test():
+
+    results = {}
+
+    tests = [
+        ("RELIANCE", "CASH"),
+        ("HDFCBANK", "CASH"),
+        ("^NSEI", "NIFTY")
+    ]
+
+    for symbol, market in tests:
+
+        try:
+
+            ltp = angel_data.get_ltp(
+                symbol,
+                market
+            )
+
+            results[symbol] = {
+                "status": "success",
+                "ltp": ltp
+            }
+
+        except Exception as e:
+
+            results[symbol] = {
+                "status": "error",
+                "message": str(e)
+            }
+
+    return {
+        "test": "Angel One Live LTP",
+        "results": results
+    }
+
+
+# =====================================
 # TOP 5 MOMENTUM SCANNER
 # =====================================
 
@@ -307,7 +350,6 @@ def scanner_top5():
         if isinstance(result, dict):
 
             if isinstance(result.get("top5"), list):
-
                 result["top5"] = result["top5"][:5]
 
         return result
@@ -351,12 +393,9 @@ def paper_buy(request: PaperBuyRequest):
 
     try:
 
-        # BUY only a current valid scanner signal
-
         result = scan_top5()
 
         if not isinstance(result, dict):
-
             raise ValueError("Scanner result unavailable")
 
         signals = result.get("top5", [])
@@ -372,7 +411,6 @@ def paper_buy(request: PaperBuyRequest):
         )
 
         if selected is None:
-
             raise ValueError(
                 "No valid BUY WATCH signal for this symbol"
             )
@@ -455,4 +493,20 @@ def paper_pnl():
     return {
         "mode": "PAPER_ONLY",
         "summary": paper_trading.daily_summary()
+    }
+
+
+# =====================================
+# APPLICATION READY
+# =====================================
+
+@app.get("/version")
+def version():
+
+    return {
+        "app": "SMART MOMENTUM PRO",
+        "version": "2.1",
+        "mode": "PAPER_ONLY",
+        "live_ltp_test": "/angel/ltp-test",
+        "auto_live_orders": False
     }
