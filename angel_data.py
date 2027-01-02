@@ -209,6 +209,12 @@ def login(force=False):
             return False
 
 
+# Compatibility wrapper for main.py.
+# Some versions of main.py call angel_data.angel_login().
+def angel_login(force=False):
+    return login(force=force)
+
+
 # =====================================================
 # CONNECTION STATUS
 # =====================================================
