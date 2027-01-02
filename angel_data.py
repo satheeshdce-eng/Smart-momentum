@@ -1,37 +1,85 @@
 
 import os
-import threading
 import logging
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import requests
 import pandas as pd
 import pyotp
-from SmartApi import SmartConnect
 
+# =====================================================
+# SMART MOMENTUM PRO - ANGEL ONE DATA ENGINE
+# IPv4 API CONNECTION
+# =====================================================
 
-# ==========================================
-# SMART MOMENTUM PRO V3.0
-# ANGEL ONE SMARTAPI CONFIGURATION
-# ==========================================
+APP_NAME = "SMART MOMENTUM PRO"
+API_BASE_URL = "https://apiconnect.angelone.in"
 
+TIMEOUT = (10, 20)
 IST = ZoneInfo("Asia/Kolkata")
 
-API_ROOT = "https://apiconnect-v2.angelone.in"
-API_TIMEOUT = 15
-
-_api = None
-_session_date = None
-_lock = threading.RLock()
-
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("SMART_MOMENTUM_PRO")
 
 
-# ==========================================
-# NSE STOCK WATCHLIST
-# ==========================================
+# =====================================================
+# CONFIGURATION
+# =====================================================
 
-WATCHLIST = {
+def get_env(*names):
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+API_KEY = get_env("ANGEL_API_KEY", "API_KEY")
+CLIENT_CODE = get_env(
+    "ANGEL_CLIENT_CODE", "CLIENT_CODE"
+)
+PASSWORD = get_env(
+    "ANGEL_PASSWORD", "ANGEL_PIN", "PASSWORD"
+)
+TOTP_SECRET = get_env(
+    "ANGEL_TOTP_SECRET", "TOTP_SECRET"
+)
+
+CLIENT_LOCAL_IP = get_env(
+    "ANGEL_LOCAL_IP"
+) or "127.0.0.1"
+
+CLIENT_PUBLIC_IP = get_env(
+    "ANGEL_PUBLIC_IP"
+) or "0.0.0.0"
+
+MAC_ADDRESS = get_env(
+    "ANGEL_MAC_ADDRESS"
+) or "00:00:00:00:00:00"
+
+
+# =====================================================
+# WATCHLIST - NSE CASH
+# =====================================================
+
+WATCHLIST = [
+    "RELIANCE",
+    "HDFCBANK",
+    "ICICIBANK",
+    "SBIN",
+    "INFY",
+    "TCS",
+    "ITC",
+    "LT",
+    "AXISBANK",
+    "KOTAKBANK"
+]
+
+
+# NSE SYMBOL TOKENS
+SYMBOL_TOKENS = {
+    "NIFTY": "99926000",
     "RELIANCE": "2885",
     "HDFCBANK": "1333",
     "ICICIBANK": "4963",
@@ -44,371 +92,438 @@ WATCHLIST = {
     "KOTAKBANK": "1922"
 }
 
-NIFTY_TOKEN = "99926000"
+
+# =====================================================
+# GLOBAL SESSION
+# =====================================================
+
+session = requests.Session()
+
+jwt_token = None
+refresh_token = None
+feed_token = None
+session_active = False
+last_error = None
 
 
-# ==========================================
-# CREDENTIALS CHECK
-# ==========================================
-
-def credentials_ready():
-
-    required = [
-        "ANGEL_API_KEY",
-        "ANGEL_CLIENT_CODE",
-        "ANGEL_PIN",
-        "ANGEL_TOTP_SECRET"
-    ]
-
-    return all(
-        os.getenv(key, "").strip()
-        for key in required
-    )
+def credentials_configured():
+    return all([
+        API_KEY,
+        CLIENT_CODE,
+        PASSWORD,
+        TOTP_SECRET
+    ])
 
 
-# ==========================================
-# ANGEL ONE LOGIN
-# ==========================================
-
-def angel_login(force=False):
-
-    global _api, _session_date
-
-    if not credentials_ready():
-        raise RuntimeError(
-            "Angel One credentials missing in Railway Variables"
-        )
-
-    today = datetime.now(IST).date()
-
-    with _lock:
-
-        if (
-            _api is not None
-            and _session_date == today
-            and not force
-        ):
-            return _api
-
-        try:
-
-            api = SmartConnect(
-                api_key=os.environ["ANGEL_API_KEY"],
-                root=API_ROOT,
-                timeout=API_TIMEOUT
-            )
-
-            otp = pyotp.TOTP(
-                os.environ["ANGEL_TOTP_SECRET"]
-            ).now()
-
-            result = api.generateSession(
-                os.environ["ANGEL_CLIENT_CODE"],
-                os.environ["ANGEL_PIN"],
-                otp
-            )
-
-            if not result or not result.get("status"):
-
-                raise RuntimeError(
-                    "Angel One authentication failed"
-                )
-
-            _api = api
-            _session_date = today
-
-            logger.info(
-                "Angel One login successful"
-            )
-
-            return _api
-
-        except Exception as exc:
-
-            _api = None
-            _session_date = None
-
-            logger.exception(
-                "Angel One login error"
-            )
-
-            raise RuntimeError(
-                f"Angel One connection failed: {type(exc).__name__}: {exc}"
-            ) from exc
-
-
-# ==========================================
-# HISTORICAL DATA
-# ==========================================
-
-def get_history(symbol, market="CASH"):
-
-    symbol = symbol.strip().upper()
-    market = market.strip().upper()
-
-    if market == "NIFTY":
-
-        token = NIFTY_TOKEN
-
-        exchange = "NSE"
-
-    else:
-
-        token = WATCHLIST.get(symbol)
-
-        exchange = "NSE"
-
-    if not token:
-
-        raise ValueError(
-            f"Invalid symbol: {symbol}"
-        )
-
-    api = angel_login()
-
-    end = datetime.now(IST)
-
-    start = end - timedelta(days=5)
-
-    params = {
-
-        "exchange": exchange,
-
-        "symboltoken": token,
-
-        "interval": "FIVE_MINUTE",
-
-        "fromdate": start.strftime(
-            "%Y-%m-%d %H:%M"
-        ),
-
-        "todate": end.strftime(
-            "%Y-%m-%d %H:%M"
-        )
+def get_headers(authenticated=False):
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-PrivateKey": API_KEY,
+        "X-UserType": "USER",
+        "X-SourceID": "WEB",
+        "X-ClientLocalIP": CLIENT_LOCAL_IP,
+        "X-ClientPublicIP": CLIENT_PUBLIC_IP,
+        "X-MACAddress": MAC_ADDRESS
     }
+
+    if authenticated and jwt_token:
+        headers["Authorization"] = (
+            "Bearer " + jwt_token
+        )
+
+    return headers
+
+
+# =====================================================
+# ANGEL ONE LOGIN
+# =====================================================
+
+def login(force=False):
+
+    global jwt_token
+    global refresh_token
+    global feed_token
+    global session_active
+    global last_error
+
+    if session_active and jwt_token and not force:
+        return True
+
+    if not credentials_configured():
+        last_error = "Angel One credentials missing"
+        logger.error(last_error)
+        return False
 
     try:
 
-        response = api.getCandleData(params)
+        totp = pyotp.TOTP(TOTP_SECRET).now()
 
-        if not response or not response.get("status"):
+        url = (
+            API_BASE_URL
+            + "/rest/auth/angelbroking/user/v1/loginByPassword"
+        )
 
-            raise RuntimeError(
-                f"Angel historical data failed: {response}"
+        payload = {
+            "clientcode": CLIENT_CODE,
+            "password": PASSWORD,
+            "totp": totp
+        }
+
+        response = session.post(
+            url,
+            json=payload,
+            headers=get_headers(),
+            timeout=TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        if not result.get("status"):
+            last_error = (
+                result.get("message")
+                or result.get("errorcode")
+                or "Angel One login rejected"
             )
+            session_active = False
+            logger.error(last_error)
+            return False
 
-        candles = response.get("data") or []
+        data = result.get("data") or {}
+
+        jwt_token = data.get("jwtToken")
+        refresh_token = data.get("refreshToken")
+        feed_token = data.get("feedToken")
+
+        if not jwt_token:
+            last_error = "JWT token missing in login response"
+            session_active = False
+            return False
+
+        session_active = True
+        last_error = None
+
+        logger.info("Angel One login successful")
+
+        return True
+
+    except requests.exceptions.Timeout:
+        last_error = "Connection timeout to Angel One IPv4 API"
+        session_active = False
+        logger.exception(last_error)
+        return False
+
+    except requests.exceptions.RequestException as exc:
+        last_error = "Network error: " + str(exc)
+        session_active = False
+        logger.exception(last_error)
+        return False
+
+    except Exception as exc:
+        last_error = str(exc)
+        session_active = False
+        logger.exception("Angel One login failed")
+        return False
+
+
+# =====================================================
+# LOGIN STATUS
+# =====================================================
+
+def connection_status():
+
+    return {
+        "provider": "Angel One SmartAPI",
+        "endpoint": API_BASE_URL,
+        "credentials_configured": credentials_configured(),
+        "session_active": session_active,
+        "last_error": last_error,
+        "market": "NSE CASH + NIFTY",
+        "live_trading": False,
+        "paper_trading": True
+    }
+
+
+def test_connection():
+
+    success = login(force=True)
+
+    return {
+        "status": "success" if success else "error",
+        "result": connection_status()
+    }
+
+
+# =====================================================
+# PROFILE TEST
+# =====================================================
+
+def get_profile():
+
+    global last_error
+
+    if not login():
+        return {
+            "status": "error",
+            "error": last_error
+        }
+
+    try:
+
+        url = (
+            API_BASE_URL
+            + "/rest/secure/angelbroking/user/v1/getProfile"
+        )
+
+        response = session.get(
+            url,
+            headers=get_headers(authenticated=True),
+            timeout=TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        if not result.get("status"):
+            last_error = result.get("message", "Profile request failed")
+            return {
+                "status": "error",
+                "error": last_error
+            }
+
+        return {
+            "status": "success",
+            "profile": result.get("data")
+        }
+
+    except Exception as exc:
+        last_error = str(exc)
+        return {
+            "status": "error",
+            "error": last_error
+        }
+
+
+# =====================================================
+# HISTORICAL MARKET DATA
+# =====================================================
+
+def get_history(
+    symbol,
+    interval="FIVE_MINUTE",
+    days=5
+):
+
+    global last_error
+
+    if not login():
+        logger.error("Login required: %s", last_error)
+        return pd.DataFrame()
+
+    symbol = symbol.upper().strip()
+
+    token = SYMBOL_TOKENS.get(symbol)
+
+    if not token:
+        logger.error("Unknown symbol: %s", symbol)
+        return pd.DataFrame()
+
+    allowed_intervals = {
+        "ONE_MINUTE": 30,
+        "THREE_MINUTE": 60,
+        "FIVE_MINUTE": 100,
+        "TEN_MINUTE": 100,
+        "FIFTEEN_MINUTE": 200,
+        "THIRTY_MINUTE": 200,
+        "ONE_HOUR": 400,
+        "ONE_DAY": 2000
+    }
+
+    if interval not in allowed_intervals:
+        logger.error("Invalid interval: %s", interval)
+        return pd.DataFrame()
+
+    days = max(
+        1,
+        min(int(days), allowed_intervals[interval])
+    )
+
+    now = datetime.now(IST)
+    start = now - timedelta(days=days)
+
+    payload = {
+        "exchange": "NSE",
+        "symboltoken": token,
+        "interval": interval,
+        "fromdate": start.strftime("%Y-%m-%d %H:%M"),
+        "todate": now.strftime("%Y-%m-%d %H:%M")
+    }
+
+    url = (
+        API_BASE_URL
+        + "/rest/secure/angelbroking/historical/v1/getCandleData"
+    )
+
+    try:
+
+        response = session.post(
+            url,
+            json=payload,
+            headers=get_headers(authenticated=True),
+            timeout=TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        if not result.get("status"):
+            last_error = (
+                result.get("message")
+                or "Historical data request failed"
+            )
+            logger.error(
+                "%s data error: %s",
+                symbol,
+                last_error
+            )
+            return pd.DataFrame()
+
+        candles = result.get("data") or []
 
         if not candles:
-
-            return None
+            logger.warning("No candles available: %s", symbol)
+            return pd.DataFrame()
 
         df = pd.DataFrame(
             candles,
             columns=[
-                "Datetime",
-                "Open",
-                "High",
-                "Low",
-                "Close",
-                "Volume"
+                "datetime",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume"
             ]
         )
 
-        df["Datetime"] = pd.to_datetime(
-            df["Datetime"]
+        df["datetime"] = pd.to_datetime(
+            df["datetime"],
+            errors="coerce"
         )
 
         for column in [
-            "Open",
-            "High",
-            "Low",
-            "Close",
-            "Volume"
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
         ]:
-
             df[column] = pd.to_numeric(
                 df[column],
                 errors="coerce"
             )
 
-        df = df.dropna()
-
-        df = df.drop_duplicates(
-            subset=["Datetime"]
+        df = df.dropna(
+            subset=["open", "high", "low", "close"]
         )
 
-        df = df.sort_values("Datetime")
+        last_error = None
 
-        df.set_index(
-            "Datetime",
-            inplace=True
+        logger.info(
+            "%s candles received: %s",
+            symbol,
+            len(df)
         )
 
-        return df
+        return df.reset_index(drop=True)
+
+    except requests.exceptions.Timeout:
+        last_error = "Historical API connection timeout"
+        logger.exception(last_error)
+        return pd.DataFrame()
 
     except Exception as exc:
-
+        last_error = str(exc)
         logger.exception(
-            f"Historical data error: {symbol}"
+            "Historical data failed for %s",
+            symbol
         )
-
-        raise RuntimeError(
-            f"Historical data unavailable for {symbol}: {exc}"
-        ) from exc
+        return pd.DataFrame()
 
 
-# ==========================================
-# LIVE MARKET PRICE
-# ==========================================
+# =====================================================
+# NIFTY DATA
+# =====================================================
 
-def get_ltp(symbol, market="CASH"):
+def get_nifty_data(
+    interval="FIVE_MINUTE",
+    days=5
+):
 
-    symbol = symbol.strip().upper()
-    market = market.strip().upper()
+    return get_history(
+        "NIFTY",
+        interval=interval,
+        days=days
+    )
 
-    if market == "NIFTY":
 
-        exchange = "NSE"
-        trading_symbol = "Nifty 50"
-        token = NIFTY_TOKEN
+# =====================================================
+# MULTI STOCK DATA
+# =====================================================
 
-    else:
+def get_all_stock_data(
+    interval="FIVE_MINUTE",
+    days=5
+):
 
-        token = WATCHLIST.get(symbol)
+    results = {}
 
-        if not token:
+    for symbol in WATCHLIST:
 
-            raise ValueError(
-                f"Invalid stock symbol: {symbol}"
+        try:
+            df = get_history(
+                symbol,
+                interval=interval,
+                days=days
             )
 
-        exchange = "NSE"
-        trading_symbol = symbol + "-EQ"
+            if not df.empty:
+                results[symbol] = df
 
-    api = angel_login()
-
-    try:
-
-        response = api.ltpData(
-            exchange,
-            trading_symbol,
-            token
-        )
-
-        if not response or not response.get("status"):
-
-            raise RuntimeError(
-                f"LTP request failed: {response}"
+        except Exception:
+            logger.exception(
+                "Stock scan failed: %s",
+                symbol
             )
 
-        data = response.get("data") or {}
-
-        ltp = data.get("ltp")
-
-        if ltp is None or float(ltp) <= 0:
-
-            raise RuntimeError(
-                "Invalid LTP received"
-            )
-
-        return float(ltp)
-
-    except Exception as exc:
-
-        logger.exception(
-            f"LTP error: {symbol}"
-        )
-
-        raise RuntimeError(
-            f"LTP unavailable for {symbol}: {exc}"
-        ) from exc
+    return results
 
 
-# ==========================================
-# ANGEL ONE CONNECTION TEST
-# ==========================================
+# =====================================================
+# DATA HEALTH
+# =====================================================
 
-def angel_connection_test():
-
-    result = {
-
-        "provider": "Angel One SmartAPI",
-
-        "endpoint": API_ROOT,
-
-        "credentials_configured": credentials_ready(),
-
-        "login": "not_tested",
-
-        "nifty_data": "not_tested",
-
-        "error": None
-
-    }
-
-    try:
-
-        api = angel_login(force=True)
-
-        result["login"] = "success"
-
-        candles = get_history(
-            "NIFTY",
-            market="NIFTY"
-        )
-
-        if candles is not None and not candles.empty:
-
-            result["nifty_data"] = "success"
-
-            result["candles_received"] = len(candles)
-
-        else:
-
-            result["nifty_data"] = "no_data"
-
-    except Exception as exc:
-
-        result["login"] = (
-            "failed"
-            if result["login"] == "not_tested"
-            else result["login"]
-        )
-
-        result["error"] = str(exc)
-
-    return result
-
-
-# ==========================================
-# ANGEL ONE STATUS
-# ==========================================
-
-def angel_status():
+def data_health():
 
     return {
-
-        "credentials_configured": credentials_ready(),
-
-        "session_active": (
-
-            _api is not None
-
-            and _session_date == datetime.now(IST).date()
-
-        ),
-
+        "app": APP_NAME,
         "provider": "Angel One SmartAPI",
-
-        "api_endpoint": API_ROOT,
-
-        "timeout_seconds": API_TIMEOUT,
-
-        "market": "NSE CASH + NIFTY",
-
+        "endpoint": API_BASE_URL,
+        "credentials_configured": credentials_configured(),
+        "session_active": session_active,
+        "watchlist_count": len(WATCHLIST),
+        "watchlist": WATCHLIST,
+        "nifty_token": SYMBOL_TOKENS["NIFTY"],
         "live_trading": False,
-
-        "paper_trading": True
-
+        "paper_trading": True,
+        "last_error": last_error
     }
+
+
+# =====================================================
+# END OF ANGEL DATA ENGINE
+# =====================================================
