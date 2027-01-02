@@ -1,75 +1,58 @@
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from datetime import datetime, timezone
-from pathlib import Path
-
-from fastapi.responses import FileResponse
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pathlib import Path
+from datetime import datetime, timezone
+import traceback
 
 import angel_data
-import paper_trading
 
-from ai_agent import scan_top5
-
-
-# =====================================
-# APPLICATION
-# =====================================
-
-app = FastAPI(
-    title="SMART MOMENTUM PRO",
-    description="AI Trading Agent - Paper Trading",
-    version="2.1"
+from ai_agent import (
+    scan_top5,
+    scan_orb,
+    backtest_orb,
+    paper_trade_scan
 )
 
 
-# =====================================
-# FILE PATHS
-# =====================================
+# ==========================================
+# SMART MOMENTUM PRO V2.0
+# ==========================================
+
+app = FastAPI(
+    title="SMART MOMENTUM PRO",
+    description="AI Momentum Scanner and ORB Trading System",
+    version="2.0"
+)
+
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
-DASHBOARD_FILE = STATIC_DIR / "index.html"
-MANIFEST_FILE = STATIC_DIR / "manifest.webmanifest"
-SW_FILE = STATIC_DIR / "sw.js"
+LIVE_TRADING = False
+PAPER_TRADING = True
+
+DAILY_MAX_LOSS = 500
+TRADE_RISK = 200
 
 
-# =====================================
-# DATABASE INITIALIZATION
-# =====================================
-
-paper_trading.init_db()
-
-
-# =====================================
+# ==========================================
 # STATIC FILES
-# =====================================
+# ==========================================
 
-app.mount(
-    "/static",
-    StaticFiles(directory=str(STATIC_DIR)),
-    name="static"
-)
+if STATIC_DIR.exists():
 
-
-# =====================================
-# REQUEST MODELS
-# =====================================
-
-class PaperBuyRequest(BaseModel):
-    symbol: str = Field(min_length=1, max_length=30)
+    app.mount(
+        "/static",
+        StaticFiles(directory=str(STATIC_DIR)),
+        name="static"
+    )
 
 
-class PaperSellRequest(BaseModel):
-    symbol: str = Field(min_length=1, max_length=30)
-    exit_price: float = Field(gt=0)
-
-
-# =====================================
+# ==========================================
 # HOME
-# =====================================
+# ==========================================
 
 @app.get("/")
 def home():
@@ -77,65 +60,66 @@ def home():
     return {
         "app": "SMART MOMENTUM PRO",
         "status": "running",
-        "version": "2.1",
+        "version": "2.0",
         "dashboard": "/dashboard",
-        "message": "Live LTP Test API Ready"
+        "message": "Trading AI Backend Ready"
     }
 
 
-# =====================================
-# MOBILE DASHBOARD
-# =====================================
+# ==========================================
+# DASHBOARD
+# ==========================================
 
 @app.get("/dashboard")
 def dashboard():
 
-    if not DASHBOARD_FILE.is_file():
-        return {
-            "status": "error",
-            "message": "Dashboard file not found"
-        }
+    file_path = STATIC_DIR / "index.html"
 
-    return FileResponse(
-        path=str(DASHBOARD_FILE),
-        media_type="text/html"
-    )
+    if not file_path.exists():
+
+        return JSONResponse(
+            status_code=404,
+            content={
+                "status": "error",
+                "message": "Dashboard HTML not found"
+            }
+        )
+
+    return FileResponse(file_path)
 
 
-# =====================================
-# PWA MANIFEST
-# =====================================
+# ==========================================
+# MANIFEST
+# ==========================================
 
 @app.get("/manifest.webmanifest")
 def manifest():
 
-    if not MANIFEST_FILE.is_file():
-        return {
-            "status": "error",
-            "message": "Manifest file not found"
-        }
+    file_path = STATIC_DIR / "manifest.webmanifest"
+
+    if not file_path.exists():
+        return {"error": "Manifest not found"}
 
     return FileResponse(
-        path=str(MANIFEST_FILE),
+        file_path,
         media_type="application/manifest+json"
     )
 
 
-# =====================================
+# ==========================================
 # SERVICE WORKER
-# =====================================
+# ==========================================
 
 @app.get("/sw.js")
 def service_worker():
 
-    if not SW_FILE.is_file():
-        return {
-            "status": "error",
-            "message": "Service worker file not found"
-        }
+    file_path = STATIC_DIR / "sw.js"
+
+    if not file_path.exists():
+        return {"error": "Service worker not found"}
 
     return FileResponse(
-        path=str(SW_FILE),
+        file_path,
         media_type="application/javascript",
         headers={
             "Service-Worker-Allowed": "/",
@@ -144,22 +128,28 @@ def service_worker():
     )
 
 
-# =====================================
-# HEALTH
-# =====================================
+# ==========================================
+# HEALTH CHECK
+# ==========================================
 
 @app.get("/health")
 def health():
 
     return {
         "status": "healthy",
-        "time": datetime.now(timezone.utc).isoformat()
+        "app": "SMART MOMENTUM PRO",
+        "version": "2.0",
+        "time": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "live_trading": False,
+        "paper_trading": True
     }
 
 
-# =====================================
+# ==========================================
 # SIGNALS
-# =====================================
+# ==========================================
 
 @app.get("/signals")
 def signals():
@@ -168,118 +158,97 @@ def signals():
 
         result = scan_top5()
 
-        return {
-            "status": "paper_trading_ready",
-            "message": "No real orders will be placed",
-            "scanner": result,
-            "signals": result.get("top5", [])
-        }
+        return result
 
     except Exception as e:
 
         return {
             "status": "error",
-            "message": "Signal generation failed",
-            "detail": str(e)
+            "message": str(e)
         }
 
 
-# =====================================
+# ==========================================
 # ANGEL ONE STATUS
-# =====================================
+# ==========================================
 
 @app.get("/angel/status")
-def angel_api_status():
+def angel_status_api():
 
     try:
 
-        return {
-            "status": "diagnostic_complete",
-            "module_loaded": True,
-            "credentials_configured": angel_data.credentials_ready(),
-            "angel_session": angel_data.angel_status()
-        }
+        return angel_data.angel_status()
 
     except Exception as e:
 
         return {
             "status": "error",
-            "message": "Angel One status check failed",
-            "detail": str(e)
+            "message": str(e)
         }
 
 
-# =====================================
+# ==========================================
 # ANGEL ONE LOGIN TEST
-# =====================================
+# ==========================================
 
 @app.get("/angel/login-test")
 def angel_login_test():
 
     try:
 
-        angel_data.angel_login(force=True)
+        result = angel_data.angel_login()
 
         return {
-            "status": "login_success",
-            "message": "Angel One login successful",
-            "session_active": True
+            "status": "success",
+            "result": str(result)
         }
 
     except Exception as e:
 
         return {
-            "status": "login_failed",
-            "message": "Check Angel One credentials and Railway logs",
-            "detail": str(e)
+            "status": "error",
+            "message": str(e)
         }
 
 
-# =====================================
+# ==========================================
 # ANGEL ONE DATA TEST
-# =====================================
+# ==========================================
 
 @app.get("/angel/data-test")
 def angel_data_test():
 
     results = {}
 
-    tests = [
+    watchlist = [
         ("RELIANCE", "CASH"),
         ("^NSEI", "NIFTY")
     ]
 
-    for symbol, market in tests:
+    for symbol, market in watchlist:
 
         try:
 
-            df = angel_data.get_history(
+            data = angel_data.get_history(
                 symbol,
                 market
             )
 
-            if df is None or df.empty:
+            if data is None or data.empty:
 
                 results[symbol] = {
                     "status": "no_data"
                 }
 
-                continue
+            else:
 
-            latest = df.iloc[-1]
-
-            results[symbol] = {
-                "status": "success",
-                "candles_received": len(df),
-                "latest_candle": {
-                    "datetime": str(df.index[-1]),
-                    "open": float(latest["Open"]),
-                    "high": float(latest["High"]),
-                    "low": float(latest["Low"]),
-                    "close": float(latest["Close"]),
-                    "volume": int(latest["Volume"])
+                results[symbol] = {
+                    "status": "success",
+                    "candles_received": len(data),
+                    "latest_candle": str(
+                        data.iloc[-1].to_dict()
+                    )
                 }
-            }
 
         except Exception as e:
 
@@ -294,219 +263,157 @@ def angel_data_test():
     }
 
 
-# =====================================
-# ANGEL ONE LIVE LTP TEST
-# =====================================
-
-@app.get("/angel/ltp-test")
-def angel_ltp_test():
-
-    results = {}
-
-    tests = [
-        ("RELIANCE", "CASH"),
-        ("HDFCBANK", "CASH"),
-        ("^NSEI", "NIFTY")
-    ]
-
-    for symbol, market in tests:
-
-        try:
-
-            ltp = angel_data.get_ltp(
-                symbol,
-                market
-            )
-
-            results[symbol] = {
-                "status": "success",
-                "ltp": ltp
-            }
-
-        except Exception as e:
-
-            results[symbol] = {
-                "status": "error",
-                "message": str(e)
-            }
-
-    return {
-        "test": "Angel One Live LTP",
-        "results": results
-    }
-
-
-# =====================================
-# TOP 5 MOMENTUM SCANNER
-# =====================================
+# ==========================================
+# TOP 5 SCANNER
+# ==========================================
 
 @app.get("/scanner/top5")
 def scanner_top5():
 
     try:
 
-        result = scan_top5()
-
-        if isinstance(result, dict):
-
-            if isinstance(result.get("top5"), list):
-                result["top5"] = result["top5"][:5]
-
-        return result
+        return scan_top5()
 
     except Exception as e:
 
         return {
             "status": "error",
-            "message": "Scanner temporarily unavailable",
-            "detail": str(e)
+            "message": str(e)
         }
 
 
-# =====================================
-# PAPER TRADING STATUS
-# =====================================
+# ==========================================
+# ORB STRATEGY SIGNAL
+# ==========================================
 
-@app.get("/paper/status")
-def paper_status():
-
-    return {
-        "app": "SMART MOMENTUM PRO",
-        "mode": "PAPER_ONLY",
-        "risk_settings": {
-            "daily_max_loss": 500,
-            "risk_per_trade": 100,
-            "max_open_trades": 2,
-            "max_daily_trades": 5
-        },
-        "daily_summary": paper_trading.daily_summary(),
-        "open_trades": paper_trading.get_open_trades()
-    }
-
-
-# =====================================
-# PAPER BUY
-# =====================================
-
-@app.post("/paper/buy")
-def paper_buy(request: PaperBuyRequest):
+@app.get("/orb-signal")
+def orb_signal():
 
     try:
 
-        result = scan_top5()
+        return scan_orb()
 
-        if not isinstance(result, dict):
-            raise ValueError("Scanner result unavailable")
+    except Exception as e:
 
-        signals = result.get("top5", [])
+        return {
+            "status": "error",
+            "strategy": "ORB AI D",
+            "message": str(e)
+        }
 
-        selected = next(
-            (
-                item for item in signals
-                if item.get("symbol", "").upper()
-                == request.symbol.upper()
-                and item.get("signal") == "BUY WATCH"
-            ),
-            None
-        )
 
-        if selected is None:
-            raise ValueError(
-                "No valid BUY WATCH signal for this symbol"
+# ==========================================
+# ORB BACKTESTING
+# ==========================================
+
+@app.get("/backtest")
+def run_backtest(days: int = 30):
+
+    try:
+
+        if days < 1 or days > 90:
+
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "message": "Days must be between 1 and 90"
+                }
             )
 
-        trade = paper_trading.open_paper_trade(
-            symbol=selected["symbol"],
-            entry_price=selected["entry"],
-            stop_loss=selected["stop_loss"],
-            target=selected["target"]
-        )
+        result = backtest_orb(days=days)
 
-        return trade
-
-    except ValueError as e:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(e)
-        )
+        return {
+            "app": "SMART MOMENTUM PRO",
+            "strategy": "ORB AI D",
+            "mode": "BACKTEST",
+            "live_trading": False,
+            "result": result
+        }
 
     except Exception as e:
 
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
-        )
+        return {
+            "status": "error",
+            "message": str(e),
+            "traceback": traceback.format_exc()
+        }
 
 
-# =====================================
-# PAPER SELL
-# =====================================
+# ==========================================
+# PAPER TRADING
+# ==========================================
 
-@app.post("/paper/sell")
-def paper_sell(request: PaperSellRequest):
+@app.get("/paper")
+def run_paper():
 
     try:
 
-        result = paper_trading.close_paper_trade(
-            symbol=request.symbol,
-            exit_price=request.exit_price
-        )
+        result = paper_trade_scan()
 
-        return result
-
-    except ValueError as e:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(e)
-        )
+        return {
+            "app": "SMART MOMENTUM PRO",
+            "mode": "PAPER TRADING",
+            "live_trading": False,
+            "trade_risk": TRADE_RISK,
+            "daily_loss_limit": DAILY_MAX_LOSS,
+            "result": result
+        }
 
     except Exception as e:
 
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
-        )
+        return {
+            "status": "error",
+            "message": str(e)
+        }
 
 
-# =====================================
-# PAPER TRADE HISTORY
-# =====================================
-
-@app.get("/paper/trades")
-def paper_trades():
-
-    return {
-        "mode": "PAPER_ONLY",
-        "trades": paper_trading.get_trade_history()
-    }
-
-
-# =====================================
-# PAPER DAILY P&L
-# =====================================
-
-@app.get("/paper/pnl")
-def paper_pnl():
-
-    return {
-        "mode": "PAPER_ONLY",
-        "summary": paper_trading.daily_summary()
-    }
-
-
-# =====================================
-# APPLICATION READY
-# =====================================
+# ==========================================
+# VERSION
+# ==========================================
 
 @app.get("/version")
 def version():
 
     return {
         "app": "SMART MOMENTUM PRO",
-        "version": "2.1",
-        "mode": "PAPER_ONLY",
-        "live_ltp_test": "/angel/ltp-test",
-        "auto_live_orders": False
+        "version": "2.0",
+        "strategy": "ORB AI D",
+        "trade_risk": 200,
+        "daily_max_loss": 500,
+        "max_trades": 2,
+        "live_trading": False,
+        "paper_trading": True
     }
+
+
+# ==========================================
+# API DOCUMENTATION
+# ==========================================
+
+@app.get("/api-info")
+def api_info():
+
+    return {
+        "app": "SMART MOMENTUM PRO",
+        "apis": [
+            "/",
+            "/dashboard",
+            "/health",
+            "/signals",
+            "/angel/status",
+            "/angel/login-test",
+            "/angel/data-test",
+            "/scanner/top5",
+            "/orb-signal",
+            "/backtest",
+            "/paper",
+            "/version",
+            "/docs"
+        ]
+    }
+
+
+# ==========================================
+# END
+# ==========================================
