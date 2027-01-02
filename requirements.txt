@@ -1,3 +1,4 @@
+
 fastapi
 uvicorn
 pandas
@@ -5,3 +6,4 @@ numpy
 requests
 pyotp
 smartapi-python
+logzero
