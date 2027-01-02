@@ -1,52 +1,63 @@
 
+import os
 import logging
-import traceback
-from datetime import datetime, timezone
+import inspect
 from pathlib import Path
+from datetime import datetime, timezone
+from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
 
-import angel_data
+# --------------------------------------------------
+# LOGGING
+# --------------------------------------------------
 
-# =====================================================
-# SMART MOMENTUM PRO - MAIN SERVER
-# VERSION 3.1
-# =====================================================
-
-APP_NAME = "SMART MOMENTUM PRO"
-VERSION = "3.1"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("SMART_MOMENTUM_PRO")
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+DASHBOARD_FILE = STATIC_DIR / "index.html"
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(APP_NAME)
+# --------------------------------------------------
+# OPTIONAL MODULE IMPORTS
+# --------------------------------------------------
 
-
-# =====================================================
-# OPTIONAL MODULES
-# =====================================================
+try:
+    import angel_data
+    ANGEL_MODULE_READY = True
+except Exception as exc:
+    angel_data = None
+    ANGEL_MODULE_READY = False
+    logger.exception("Angel data import failed: %s", exc)
 
 try:
     import ai_agent
     AI_MODULE_READY = True
-    AI_IMPORT_ERROR = None
 except Exception as exc:
     ai_agent = None
     AI_MODULE_READY = False
-    AI_IMPORT_ERROR = str(exc)
+    logger.exception("AI agent import failed: %s", exc)
 
+try:
+    import paper_trading
+    PAPER_MODULE_READY = True
+except Exception as exc:
+    paper_trading = None
+    PAPER_MODULE_READY = False
+    logger.exception("Paper trading import failed: %s", exc)
 
-# =====================================================
-# FASTAPI APP
-# =====================================================
+# --------------------------------------------------
+# APP CONFIGURATION
+# --------------------------------------------------
 
 app = FastAPI(
-    title=APP_NAME,
-    description="AI Momentum Scanner and Angel One Trading Platform",
-    version=VERSION
+    title="SMART MOMENTUM PRO",
+    description="AI Momentum Scanner - Angel One SmartAPI",
+    version="3.0"
 )
 
 app.add_middleware(
@@ -54,574 +65,627 @@ app.add_middleware(
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
 )
 
-
-# =====================================================
+# --------------------------------------------------
 # STATIC FILES
-# =====================================================
+# --------------------------------------------------
 
 if STATIC_DIR.exists():
     app.mount(
         "/static",
-        __import__("fastapi").staticfiles.StaticFiles(
-            directory=str(STATIC_DIR)
-        ),
+        StaticFiles(directory=str(STATIC_DIR)),
         name="static"
     )
+else:
+    logger.warning("Static directory not found: %s", STATIC_DIR)
+
+# --------------------------------------------------
+# SAFE MODULE FUNCTION CALL
+# --------------------------------------------------
+
+def module_function(module, names):
+    if module is None:
+        return None
+
+    for name in names:
+        func = getattr(module, name, None)
+        if callable(func):
+            return func
+
+    return None
 
 
-# =====================================================
-# SAFE FUNCTION CALL
-# =====================================================
+def safe_credentials_ready():
+    if angel_data is None:
+        return False
 
-def safe_call(module, function_name, *args, **kwargs):
+    value = getattr(angel_data, "credentials_ready", False)
 
     try:
-        function = getattr(module, function_name, None)
+        return bool(value() if callable(value) else value)
+    except Exception:
+        return False
 
-        if not callable(function):
-            return {
-                "status": "error",
-                "message": (
-                    f"Function {function_name} not available"
-                )
-            }
 
-        result = function(*args, **kwargs)
+def safe_angel_status():
+    if angel_data is None:
+        return {"status": "module_error"}
 
-        return result
+    func = module_function(
+        angel_data,
+        ["angel_status", "get_status"]
+    )
 
-    except Exception as exc:
-        logger.exception(
-            "Function failed: %s",
-            function_name
+    if func:
+        try:
+            return func()
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    return {
+        "credentials_configured": safe_credentials_ready(),
+        "session_active": False,
+        "provider": "Angel One SmartAPI"
+    }
+
+
+def safe_scan():
+    if ai_agent is None:
+        raise HTTPException(
+            status_code=503,
+            detail="AI agent module unavailable"
         )
 
-        return {
-            "status": "error",
-            "message": str(exc)
-        }
+    func = module_function(
+        ai_agent,
+        ["scan_top5"]
+    )
+
+    if func is None:
+        raise HTTPException(
+            status_code=500,
+            detail="scan_top5 function not found in ai_agent.py"
+        )
+
+    try:
+        return func()
+    except Exception as exc:
+        logger.exception("Scanner error")
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
-# =====================================================
+# --------------------------------------------------
 # HOME
-# =====================================================
+# --------------------------------------------------
 
 @app.get("/")
 def home():
-
     return {
-        "app": APP_NAME,
-        "version": VERSION,
+        "app": "SMART MOMENTUM PRO",
+        "version": "3.0",
         "status": "running",
         "dashboard": "/dashboard",
         "scanner": "/scanner/top5",
-        "angel_status": "/angel/status",
-        "angel_login": "/angel/login-test",
-        "angel_data": "/angel/data-test",
         "paper_trading": "/paper",
-        "live_trading": False,
-        "paper_trading_enabled": True
+        "live_trading": False
     }
 
 
-# =====================================================
-# HEALTH CHECK
-# =====================================================
+# --------------------------------------------------
+# DASHBOARD
+# --------------------------------------------------
+
+@app.get("/dashboard")
+def dashboard():
+    if not DASHBOARD_FILE.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="static/index.html not found"
+        )
+
+    return FileResponse(
+        str(DASHBOARD_FILE),
+        media_type="text/html"
+    )
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    file = STATIC_DIR / "manifest.webmanifest"
+
+    if not file.exists():
+        raise HTTPException(status_code=404, detail="Manifest not found")
+
+    return FileResponse(
+        str(file),
+        media_type="application/manifest+json"
+    )
+
+
+@app.get("/sw.js")
+def service_worker():
+    file = STATIC_DIR / "sw.js"
+
+    if not file.exists():
+        raise HTTPException(status_code=404, detail="Service worker not found")
+
+    return FileResponse(
+        str(file),
+        media_type="application/javascript"
+    )
+
+
+# --------------------------------------------------
+# HEALTH
+# --------------------------------------------------
 
 @app.get("/health")
 def health():
-
     return {
         "status": "healthy",
-        "app": APP_NAME,
-        "version": VERSION,
-        "time": datetime.now(
-            timezone.utc
-        ).isoformat(),
+        "app": "SMART MOMENTUM PRO",
+        "version": "3.0",
+        "time": datetime.now(timezone.utc).isoformat(),
+        "angel_module": ANGEL_MODULE_READY,
         "ai_module": AI_MODULE_READY,
-        "angel_module": True
+        "paper_module": PAPER_MODULE_READY
     }
 
 
-# =====================================================
-# DEBUG VERSION
-# =====================================================
-
-@app.get("/debug/version")
-def debug_version():
-
+@app.get("/version")
+def version():
     return {
-        "app": APP_NAME,
-        "version": VERSION,
-        "main_file": "main.py",
-        "angel_module_ready": True,
-        "ai_module_ready": AI_MODULE_READY,
-        "ai_import_error": AI_IMPORT_ERROR,
-        "angel_credentials_function": callable(
-            getattr(angel_data, "credentials_ready", None)
-        ),
-        "angel_status_function": callable(
-            getattr(angel_data, "connection_status", None)
-        )
+        "app": "SMART MOMENTUM PRO",
+        "version": "3.0"
     }
 
 
-# =====================================================
+# --------------------------------------------------
 # ANGEL ONE STATUS
-# =====================================================
+# --------------------------------------------------
 
 @app.get("/angel/status")
 def angel_status():
+    result = safe_angel_status()
 
-    try:
-
-        credentials_function = getattr(
-            angel_data,
-            "credentials_ready",
-            None
-        )
-
-        status_function = getattr(
-            angel_data,
-            "connection_status",
-            None
-        )
-
-        if callable(credentials_function):
-            credentials = bool(credentials_function())
-        else:
-            credentials = False
-
-        if callable(status_function):
-            result = status_function()
-        else:
-            result = {}
-
-        return {
-            "app": APP_NAME,
-            "provider": "Angel One SmartAPI",
-            "status": "success",
-            "credentials_configured": credentials,
-            "session_active": result.get(
-                "session_active", False
-            ),
-            "endpoint": result.get("endpoint"),
-            "last_error": result.get("last_error"),
-            "live_trading": False,
-            "paper_trading": True
-        }
-
-    except Exception as exc:
-
-        logger.exception("Angel status error")
-
-        return {
-            "status": "error",
-            "message": str(exc)
-        }
+    return {
+        "provider": "Angel One SmartAPI",
+        "credentials_configured": safe_credentials_ready(),
+        "module_ready": ANGEL_MODULE_READY,
+        "details": result
+    }
 
 
-# =====================================================
+# --------------------------------------------------
 # ANGEL ONE LOGIN TEST
-# =====================================================
+# --------------------------------------------------
 
 @app.get("/angel/login-test")
 def angel_login_test():
-
-    try:
-
-        function = getattr(
-            angel_data,
-            "test_connection",
-            None
+    if not ANGEL_MODULE_READY:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "reason": "angel_data module unavailable"}
         )
 
-        if callable(function):
-            result = function()
-        else:
-            result = {
-                "status": "error",
-                "message": "test_connection unavailable"
-            }
+    if not safe_credentials_ready():
+        return {
+            "status": "error",
+            "reason": "Angel One credentials are not configured"
+        }
+
+    login = module_function(
+        angel_data,
+        ["angel_login"]
+    )
+
+    if login is None:
+        return {
+            "status": "error",
+            "reason": "angel_login function not found"
+        }
+
+    try:
+        result = login(force=True)
 
         return {
-            "app": APP_NAME,
-            "test": "ANGEL ONE CONNECTION",
-            "result": result,
-            "live_trading": False,
-            "paper_trading": True
+            "status": "success",
+            "provider": "Angel One SmartAPI",
+            "result": result
         }
 
     except Exception as exc:
-
-        logger.exception("Angel login test failed")
-
+        logger.exception("Angel login failed")
         return {
             "status": "error",
             "reason": str(exc)
         }
 
 
-# =====================================================
-# ANGEL ONE PROFILE TEST
-# =====================================================
-
-@app.get("/angel/profile")
-def angel_profile():
-
-    return safe_call(
-        angel_data,
-        "get_profile"
-    )
+@app.get("/angel/connection-test")
+def angel_connection_test():
+    return {
+        "status": "diagnostic",
+        "credentials_configured": safe_credentials_ready(),
+        "angel_module_ready": ANGEL_MODULE_READY,
+        "provider": "Angel One SmartAPI",
+        "note": "Use /angel/login-test to test API login"
+    }
 
 
-# =====================================================
-# ANGEL ONE MARKET DATA TEST
-# =====================================================
+# --------------------------------------------------
+# ANGEL ONE MARKET DATA
+# --------------------------------------------------
 
 @app.get("/angel/data-test")
 def angel_data_test():
 
-    try:
-
-        function = getattr(
-            angel_data,
-            "get_nifty_data",
-            None
+    if not ANGEL_MODULE_READY:
+        raise HTTPException(
+            status_code=503,
+            detail="Angel data module unavailable"
         )
 
-        if not callable(function):
-            return {
+    if not safe_credentials_ready():
+        return {
+            "status": "error",
+            "reason": "Credentials not configured"
+        }
+
+    history = module_function(
+        angel_data,
+        ["get_history"]
+    )
+
+    if history is None:
+        return {
+            "status": "error",
+            "reason": "get_history function not found"
+        }
+
+    results = {}
+
+    for symbol in ["RELIANCE", "^NSEI"]:
+        try:
+            data = history(symbol)
+
+            results[symbol] = {
+                "status": "success",
+                "data": data
+            }
+
+        except Exception as exc:
+            results[symbol] = {
                 "status": "error",
-                "message": "get_nifty_data unavailable"
+                "reason": str(exc)
             }
 
-        df = function(
-            interval="FIVE_MINUTE",
-            days=5
-        )
+    return {
+        "provider": "Angel One SmartAPI",
+        "results": results
+    }
 
-        if df is None or df.empty:
-            return {
-                "status": "no_data",
-                "message": "NIFTY candles unavailable",
-                "last_error": getattr(
-                    angel_data,
-                    "last_error",
-                    None
-                )
-            }
 
-        latest = df.iloc[-1].to_dict()
+# --------------------------------------------------
+# WATCHLIST
+# --------------------------------------------------
 
-        if hasattr(latest.get("datetime"), "isoformat"):
-            latest["datetime"] = (
-                latest["datetime"].isoformat()
-            )
+@app.get("/scanner/watchlist")
+def watchlist():
+
+    default_stocks = [
+        "RELIANCE",
+        "HDFCBANK",
+        "ICICIBANK",
+        "SBIN",
+        "INFY",
+        "TCS",
+        "ITC",
+        "LT",
+        "AXISBANK",
+        "KOTAKBANK"
+    ]
+
+    return {
+        "status": "success",
+        "total_stocks": len(default_stocks),
+        "stocks": default_stocks
+    }
+
+
+# --------------------------------------------------
+# STOCK DATA
+# --------------------------------------------------
+
+@app.get("/scanner/stock-data/{symbol}")
+def stock_data(symbol: str):
+
+    if not ANGEL_MODULE_READY:
+        raise HTTPException(status_code=503, detail="Angel module unavailable")
+
+    history = module_function(angel_data, ["get_history"])
+
+    if history is None:
+        raise HTTPException(status_code=500, detail="get_history unavailable")
+
+    try:
+        data = history(symbol.upper())
 
         return {
             "status": "success",
-            "symbol": "NIFTY",
-            "interval": "FIVE_MINUTE",
-            "candles_received": len(df),
-            "latest_candle": latest,
-            "live_trading": False,
-            "paper_trading": True
+            "symbol": symbol.upper(),
+            "data": data
         }
 
     except Exception as exc:
-
-        logger.exception("Market data test failed")
-
-        return {
-            "status": "error",
-            "message": str(exc)
-        }
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
-# =====================================================
-# NIFTY MARKET DIRECTION
-# =====================================================
-
-@app.get("/market/status")
-def market_status():
-
-    if not AI_MODULE_READY:
-        return {
-            "status": "error",
-            "message": AI_IMPORT_ERROR
-        }
-
-    return safe_call(
-        ai_agent,
-        "get_market_direction"
-    )
-
-
-# =====================================================
+# --------------------------------------------------
 # TOP 5 MOMENTUM SCANNER
-# =====================================================
+# --------------------------------------------------
 
 @app.get("/scanner/top5")
 def scanner_top5():
 
-    if not AI_MODULE_READY:
-        return {
-            "status": "error",
-            "message": "AI module unavailable",
-            "details": AI_IMPORT_ERROR,
-            "top5": []
-        }
-
-    result = safe_call(
-        ai_agent,
-        "scan_top5"
-    )
-
-    return result
-
-
-# =====================================================
-# ORB SCANNER
-# =====================================================
-
-@app.get("/scanner/orb")
-def scanner_orb():
-
-    if not AI_MODULE_READY:
-        return {
-            "status": "error",
-            "message": "AI module unavailable"
-        }
-
-    return safe_call(
-        ai_agent,
-        "scan_orb"
-    )
-
-
-# =====================================================
-# ORB BACKTEST
-# =====================================================
-
-@app.get("/backtest/orb")
-def orb_backtest(days: int = 30):
-
-    if not AI_MODULE_READY:
-        return {
-            "status": "error",
-            "message": "AI module unavailable"
-        }
-
-    days = max(1, min(days, 365))
-
-    return safe_call(
-        ai_agent,
-        "backtest_orb",
-        days=days
-    )
-
-
-# =====================================================
-# PAPER TRADING
-# =====================================================
-
-@app.get("/paper")
-def paper_trading():
-
-    if not AI_MODULE_READY:
-        return {
-            "status": "error",
-            "message": "AI module unavailable"
-        }
-
-    result = safe_call(
-        ai_agent,
-        "paper_trade_scan"
-    )
+    result = safe_scan()
 
     return {
-        "app": APP_NAME,
-        "mode": "PAPER TRADING",
-        "live_trading": False,
-        "paper_trading": True,
-        "result": result
+        "app": "SMART MOMENTUM PRO",
+        "status": "success",
+        "version": "3.0",
+        "scan_time": datetime.now(timezone.utc).isoformat(),
+        "result": result,
+        "live_trading": False
     }
 
 
-# =====================================================
-# PAPER TRADING STATUS
-# =====================================================
-
-@app.get("/paper/status")
-def paper_status():
-
-    return {
-        "app": APP_NAME,
-        "mode": "PAPER",
-        "enabled": True,
-        "live_trading": False,
-        "maximum_daily_loss": 500,
-        "automatic_live_orders": False
-    }
-
-
-# =====================================================
+# --------------------------------------------------
 # SIGNALS
-# =====================================================
+# --------------------------------------------------
 
 @app.get("/signals")
 def signals():
+    return safe_scan()
 
-    if not AI_MODULE_READY:
+
+# --------------------------------------------------
+# ORB SIGNAL
+# --------------------------------------------------
+
+@app.get("/orb-signal")
+def orb_signal():
+
+    func = module_function(
+        ai_agent,
+        ["scan_orb"]
+    )
+
+    if func is None:
         return {
-            "status": "waiting_for_ai_module",
-            "signals": []
+            "status": "unavailable",
+            "reason": "scan_orb not found in ai_agent.py"
         }
 
-    return safe_call(
+    try:
+        return func()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# --------------------------------------------------
+# BACKTEST
+# --------------------------------------------------
+
+@app.get("/backtest")
+def backtest(days: int = Query(default=30, ge=1, le=365)):
+
+    func = module_function(
         ai_agent,
-        "scan_top5"
+        ["backtest_orb"]
     )
 
+    if func is None:
+        return {
+            "status": "unavailable",
+            "reason": "backtest_orb not found"
+        }
 
-# =====================================================
-# DASHBOARD
-# =====================================================
-
-@app.get("/dashboard")
-def dashboard():
-
-    candidates = [
-        STATIC_DIR / "index.html",
-        BASE_DIR / "dashboard.html",
-        BASE_DIR / "index.html"
-    ]
-
-    for file_path in candidates:
-
-        if file_path.exists():
-            return FileResponse(
-                str(file_path),
-                media_type="text/html"
-            )
-
-    return HTMLResponse("""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>SMART MOMENTUM PRO</title>
-        <meta name="viewport"
-              content="width=device-width, initial-scale=1">
-        <style>
-            body {
-                background: #080d18;
-                color: white;
-                font-family: Arial;
-                text-align: center;
-                padding: 40px 15px;
-            }
-            .card {
-                background: #172235;
-                padding: 25px;
-                border-radius: 15px;
-                margin: 15px auto;
-                max-width: 500px;
-            }
-            a {
-                color: #42d6a4;
-                display: block;
-                padding: 12px;
-            }
-        </style>
-    </head>
-    <body>
-        <h1>SMART MOMENTUM PRO</h1>
-        <div class="card">
-            <h2>AI MOMENTUM SCANNER</h2>
-            <a href="/angel/status">Angel One Status</a>
-            <a href="/angel/login-test">Angel Login Test</a>
-            <a href="/angel/data-test">NIFTY Data Test</a>
-            <a href="/scanner/top5">Top 5 Scanner</a>
-            <a href="/paper">Paper Trading</a>
-            <a href="/docs">API Documentation</a>
-        </div>
-    </body>
-    </html>
-    """)
+    try:
+        return func(days=days)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
-# =====================================================
-# MANIFEST
-# =====================================================
+# --------------------------------------------------
+# PAPER TRADING STATUS
+# --------------------------------------------------
 
-@app.get("/manifest.webmanifest")
-def manifest():
+@app.get("/paper")
+def paper_status():
 
-    file_path = STATIC_DIR / "manifest.webmanifest"
+    if not PAPER_MODULE_READY:
+        return {
+            "status": "unavailable",
+            "paper_trading": True
+        }
 
-    if file_path.exists():
-        return FileResponse(
-            str(file_path),
-            media_type="application/manifest+json"
-        )
-
-    return {
-        "name": APP_NAME,
-        "short_name": "SMART MOMENTUM",
-        "start_url": "/dashboard",
-        "display": "standalone",
-        "background_color": "#080d18",
-        "theme_color": "#080d18"
-    }
-
-
-# =====================================================
-# SERVICE WORKER
-# =====================================================
-
-@app.get("/sw.js")
-def service_worker():
-
-    file_path = STATIC_DIR / "sw.js"
-
-    if file_path.exists():
-        return FileResponse(
-            str(file_path),
-            media_type="application/javascript"
-        )
-
-    return HTMLResponse(
-        "/* Service worker not configured */",
-        media_type="application/javascript"
+    func = module_function(
+        paper_trading,
+        ["get_status", "paper_status", "get_account"]
     )
 
-
-# =====================================================
-# ROOT INFORMATION
-# =====================================================
-
-@app.get("/api/info")
-def api_info():
+    if func:
+        try:
+            return func()
+        except Exception as exc:
+            return {"status": "error", "reason": str(exc)}
 
     return {
-        "app": APP_NAME,
-        "version": VERSION,
-        "status": "running",
-        "watchlist": getattr(
-            angel_data,
-            "WATCHLIST",
-            []
-        ),
-        "ai_module": AI_MODULE_READY,
+        "status": "ready",
         "paper_trading": True,
         "live_trading": False
     }
 
 
-# =====================================================
-# END OF MAIN.PY
-# =====================================================
+@app.get("/paper/status")
+def paper_status_alias():
+    return paper_status()
+
+
+# --------------------------------------------------
+# PAPER TRADING BUY / SELL
+# --------------------------------------------------
+
+def paper_action(action, symbol, quantity, price):
+
+    if not PAPER_MODULE_READY:
+        raise HTTPException(
+            status_code=503,
+            detail="Paper trading module unavailable"
+        )
+
+    names = (
+        ["buy", "paper_buy", "execute_buy"]
+        if action == "BUY"
+        else ["sell", "paper_sell", "execute_sell"]
+    )
+
+    func = module_function(paper_trading, names)
+
+    if func is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Matching paper trading function not found. Check paper_trading.py"
+        )
+
+    try:
+        return func(
+            symbol=symbol,
+            quantity=quantity,
+            price=price
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/paper/buy")
+def paper_buy(payload: dict):
+
+    return paper_action(
+        "BUY",
+        str(payload.get("symbol", "")).upper(),
+        int(payload.get("quantity", 1)),
+        float(payload.get("price", 0))
+    )
+
+
+@app.post("/paper/sell")
+def paper_sell(payload: dict):
+
+    return paper_action(
+        "SELL",
+        str(payload.get("symbol", "")).upper(),
+        int(payload.get("quantity", 1)),
+        float(payload.get("price", 0))
+    )
+
+
+# --------------------------------------------------
+# PAPER TRADES
+# --------------------------------------------------
+
+@app.get("/paper/trades")
+def paper_trades():
+
+    func = module_function(
+        paper_trading,
+        ["get_trades", "list_trades", "paper_trades"]
+    )
+
+    if func is None:
+        return {"status": "unavailable", "trades": []}
+
+    try:
+        return func()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/paper/pnl")
+def paper_pnl():
+
+    func = module_function(
+        paper_trading,
+        ["get_pnl", "calculate_pnl", "paper_pnl"]
+    )
+
+    if func is None:
+        return {"status": "unavailable", "pnl": 0}
+
+    try:
+        return func()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# --------------------------------------------------
+# API INFORMATION
+# --------------------------------------------------
+
+@app.get("/api-info")
+def api_info():
+
+    return {
+        "app": "SMART MOMENTUM PRO",
+        "version": "3.0",
+        "endpoints": [
+            "/",
+            "/dashboard",
+            "/health",
+            "/version",
+            "/angel/status",
+            "/angel/login-test",
+            "/angel/connection-test",
+            "/angel/data-test",
+            "/scanner/watchlist",
+            "/scanner/top5",
+            "/signals",
+            "/orb-signal",
+            "/backtest",
+            "/paper",
+            "/paper/status",
+            "/paper/buy",
+            "/paper/sell",
+            "/paper/trades",
+            "/paper/pnl"
+        ],
+        "live_trading": False,
+        "paper_trading": True
+    }
+
+
+# --------------------------------------------------
+# STARTUP
+# --------------------------------------------------
+
+@app.on_event("startup")
+async def startup_event():
+
+    logger.info("SMART MOMENTUM PRO V3.0 starting...")
+
+    if PAPER_MODULE_READY:
+        init_func = getattr(paper_trading, "init_db", None)
+
+        if callable(init_func):
+            try:
+                init_func()
+                logger.info("Paper trading database initialized")
+            except Exception:
+                logger.exception("Paper trading database initialization failed")
+
+    logger.info("Angel module ready: %s", ANGEL_MODULE_READY)
+    logger.info("AI module ready: %s", AI_MODULE_READY)
+    logger.info("SMART MOMENTUM PRO started successfully")
