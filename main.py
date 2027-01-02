@@ -7,9 +7,9 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
-# =====================================
+# =========================================
 # SMART MOMENTUM PRO V3.0
-# =====================================
+# =========================================
 
 APP_VERSION = "3.0"
 
@@ -23,9 +23,10 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DASHBOARD_FILE = STATIC_DIR / "index.html"
 
-# =====================================
-# SAFE MODULE IMPORTS
-# =====================================
+
+# =========================================
+# MODULE IMPORTS
+# =========================================
 
 ANGEL_MODULE_READY = False
 ANGEL_IMPORT_ERROR = None
@@ -35,6 +36,7 @@ try:
     ANGEL_MODULE_READY = True
 except Exception as exc:
     ANGEL_IMPORT_ERROR = str(exc)
+
 
 AI_MODULE_READY = False
 AI_IMPORT_ERROR = None
@@ -46,9 +48,9 @@ except Exception as exc:
     AI_IMPORT_ERROR = str(exc)
 
 
-# =====================================
+# =========================================
 # HOME
-# =====================================
+# =========================================
 
 @app.get("/")
 def home():
@@ -63,14 +65,32 @@ def home():
     }
 
 
-# =====================================
+# =========================================
+# HEALTH
+# =========================================
+
+@app.get("/health")
+def health():
+
+    return {
+        "status": "healthy",
+        "version": APP_VERSION,
+        "angel_module": ANGEL_MODULE_READY,
+        "ai_module": AI_MODULE_READY,
+        "live_trading": False,
+        "paper_trading": True
+    }
+
+
+# =========================================
 # DASHBOARD
-# =====================================
+# =========================================
 
 @app.get("/dashboard")
 def dashboard():
 
     if DASHBOARD_FILE.exists():
+
         return FileResponse(DASHBOARD_FILE)
 
     return {
@@ -80,24 +100,9 @@ def dashboard():
     }
 
 
-# =====================================
-# HEALTH
-# =====================================
-
-@app.get("/health")
-def health():
-
-    return {
-        "status": "healthy",
-        "version": APP_VERSION,
-        "live_trading": False,
-        "paper_trading": True
-    }
-
-
-# =====================================
-# VERSION DEBUG
-# =====================================
+# =========================================
+# VERSION
+# =========================================
 
 @app.get("/debug/version")
 def debug_version():
@@ -105,24 +110,22 @@ def debug_version():
     return {
         "app": "SMART MOMENTUM PRO",
         "version": APP_VERSION,
-        "main_py": "V3.0",
         "time": datetime.now(timezone.utc).isoformat()
     }
 
 
-# =====================================
+# =========================================
 # ANGEL ONE STATUS
-# =====================================
+# =========================================
 
 @app.get("/angel/status")
-def angel_api_status():
+def angel_status():
 
     if not ANGEL_MODULE_READY:
 
         return {
             "status": "error",
-            "module_loaded": False,
-            "import_error": ANGEL_IMPORT_ERROR
+            "reason": ANGEL_IMPORT_ERROR
         }
 
     try:
@@ -132,20 +135,20 @@ def angel_api_status():
             "module_loaded": True,
             "credentials_configured":
                 angel_data.credentials_ready(),
-            "angel_session": angel_data.angel_status()
+            "session": angel_data.angel_status()
         }
 
     except Exception as exc:
 
         return {
             "status": "error",
-            "status_check_error": str(exc)
+            "reason": str(exc)
         }
 
 
-# =====================================
-# ANGEL ONE LOGIN TEST
-# =====================================
+# =========================================
+# ANGEL LOGIN TEST
+# =========================================
 
 @app.get("/angel/login-test")
 def angel_login_test():
@@ -163,7 +166,7 @@ def angel_login_test():
 
             return {
                 "status": "error",
-                "reason": "Angel credentials missing"
+                "reason": "Credentials missing"
             }
 
         angel_data.angel_login(force=True)
@@ -181,9 +184,9 @@ def angel_login_test():
         }
 
 
-# =====================================
-# ANGEL ONE DATA TEST
-# =====================================
+# =========================================
+# ANGEL MARKET DATA TEST
+# =========================================
 
 @app.get("/angel/data-test")
 def angel_data_test():
@@ -245,16 +248,18 @@ def angel_data_test():
     }
 
 
-# =====================================
+# =========================================
 # NETWORK DIAGNOSTIC
-# =====================================
+# =========================================
 
 @app.get("/network-test")
 def network_test():
 
     hosts = [
         "apiconnect.angelone.in",
-        "apiconnect-v2.angelone.in"
+        "apiconnect-v2.angelone.in",
+        "www.google.com",
+        "www.cloudflare.com"
     ]
 
     results = {}
@@ -278,13 +283,16 @@ def network_test():
 
             result["dns"] = "success"
 
+            seen = set()
+
             for family, socktype, proto, canonname, sockaddr in addresses:
 
                 ip = sockaddr[0]
 
-                if ip in result["addresses"]:
+                if ip in seen:
                     continue
 
+                seen.add(ip)
                 result["addresses"].append(ip)
 
                 family_name = (
@@ -304,32 +312,47 @@ def network_test():
                         raw.settimeout(6)
                         raw.connect(sockaddr)
 
-                        result["tcp_443"].append({
-                            "ip": ip,
-                            "family": family_name,
-                            "status": "success"
-                        })
+                    result["tcp_443"].append({
+                        "ip": ip,
+                        "family": family_name,
+                        "status": "success"
+                    })
+
+                    try:
 
                         context = ssl.create_default_context()
 
-                        with context.wrap_socket(
-                            raw,
-                            server_hostname=host
-                        ) as secure:
+                        with socket.create_connection(
+                            sockaddr,
+                            timeout=6
+                        ) as tcp:
 
-                            result["tls"].append({
-                                "ip": ip,
-                                "status": "success",
-                                "version": secure.version()
-                            })
+                            with context.wrap_socket(
+                                tcp,
+                                server_hostname=host
+                            ) as secure:
 
-                except Exception as exc:
+                                result["tls"].append({
+                                    "ip": ip,
+                                    "status": "success",
+                                    "version": secure.version()
+                                })
+
+                    except Exception as tls_exc:
+
+                        result["tls"].append({
+                            "ip": ip,
+                            "status": "failed",
+                            "error": str(tls_exc)
+                        })
+
+                except Exception as tcp_exc:
 
                     result["tcp_443"].append({
                         "ip": ip,
                         "family": family_name,
                         "status": "failed",
-                        "error": str(exc)
+                        "error": str(tcp_exc)
                     })
 
         except Exception as exc:
@@ -341,14 +364,15 @@ def network_test():
 
     return {
         "app": "SMART MOMENTUM PRO",
+        "version": APP_VERSION,
         "test": "RAILWAY NETWORK DIAGNOSTIC",
         "results": results
     }
 
 
-# =====================================
+# =========================================
 # TOP 5 SCANNER
-# =====================================
+# =========================================
 
 @app.get("/scanner/top5")
 def scanner_top5():
@@ -380,9 +404,9 @@ def scanner_top5():
         }
 
 
-# =====================================
-# PAPER TRADING SIGNALS
-# =====================================
+# =========================================
+# PAPER TRADING STATUS
+# =========================================
 
 @app.get("/signals")
 def signals():
@@ -397,16 +421,19 @@ def signals():
     }
 
 
-# =====================================
+# =========================================
 # PWA MANIFEST
-# =====================================
+# =========================================
 
 @app.get("/manifest.webmanifest")
 def manifest():
 
-    manifest_file = STATIC_DIR / "manifest.webmanifest"
+    manifest_file = (
+        STATIC_DIR / "manifest.webmanifest"
+    )
 
     if manifest_file.exists():
+
         return FileResponse(
             manifest_file,
             media_type="application/manifest+json"
@@ -422,9 +449,9 @@ def manifest():
     }
 
 
-# =====================================
+# =========================================
 # SERVICE WORKER
-# =====================================
+# =========================================
 
 @app.get("/sw.js")
 def service_worker():
@@ -432,6 +459,7 @@ def service_worker():
     sw_file = STATIC_DIR / "sw.js"
 
     if sw_file.exists():
+
         return FileResponse(
             sw_file,
             media_type="application/javascript"
