@@ -1,440 +1,443 @@
 
-from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
-
-from pathlib import Path
+import socket
+import ssl
 from datetime import datetime, timezone
-import traceback
+from pathlib import Path
 
-import angel_data
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
 
-from ai_agent import (
-    scan_top5,
-    scan_orb,
-    backtest_orb,
-    paper_trade_scan
-)
-
-
-# ==========================================
+# =====================================
 # SMART MOMENTUM PRO V3.0
-# MAIN API SERVER
-# ==========================================
+# =====================================
+
+APP_VERSION = "3.0"
 
 app = FastAPI(
     title="SMART MOMENTUM PRO",
-    description="NSE Multi-Stock AI Momentum Scanner",
-    version="3.0"
+    description="Multi Stock ORB AI Scanner",
+    version=APP_VERSION
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+DASHBOARD_FILE = STATIC_DIR / "index.html"
 
-LIVE_TRADING = False
-PAPER_TRADING = True
+# =====================================
+# SAFE MODULE IMPORTS
+# =====================================
 
-TRADE_RISK = 200
-DAILY_MAX_LOSS = 500
+ANGEL_MODULE_READY = False
+ANGEL_IMPORT_ERROR = None
 
-WATCHLIST = angel_data.WATCHLIST
+try:
+    import angel_data
+    ANGEL_MODULE_READY = True
+except Exception as exc:
+    ANGEL_IMPORT_ERROR = str(exc)
+
+AI_MODULE_READY = False
+AI_IMPORT_ERROR = None
+
+try:
+    from ai_agent import scan_top5
+    AI_MODULE_READY = True
+except Exception as exc:
+    AI_IMPORT_ERROR = str(exc)
 
 
-# ==========================================
-# STATIC FILES
-# ==========================================
-
-if STATIC_DIR.exists():
-
-    app.mount(
-        "/static",
-        StaticFiles(directory=str(STATIC_DIR)),
-        name="static"
-    )
-
-
-# ==========================================
+# =====================================
 # HOME
-# ==========================================
+# =====================================
 
 @app.get("/")
 def home():
 
     return {
+        "status": "healthy",
         "app": "SMART MOMENTUM PRO",
-        "status": "running",
-        "version": "3.0",
-        "market": "NSE CASH + OPTIONS",
-        "watchlist": len(WATCHLIST),
-        "dashboard": "/dashboard",
+        "version": APP_VERSION,
+        "time": datetime.now(timezone.utc).isoformat(),
         "live_trading": False,
         "paper_trading": True
     }
 
 
-# ==========================================
+# =====================================
 # DASHBOARD
-# ==========================================
+# =====================================
 
 @app.get("/dashboard")
 def dashboard():
 
-    file_path = STATIC_DIR / "index.html"
+    if DASHBOARD_FILE.exists():
+        return FileResponse(DASHBOARD_FILE)
 
-    if not file_path.exists():
-
-        return JSONResponse(
-            status_code=404,
-            content={
-                "status": "error",
-                "message": "Dashboard index.html not found"
-            }
-        )
-
-    return FileResponse(file_path)
+    return {
+        "status": "error",
+        "message": "Dashboard file not found",
+        "expected": str(DASHBOARD_FILE)
+    }
 
 
-# ==========================================
+# =====================================
 # HEALTH
-# ==========================================
+# =====================================
 
 @app.get("/health")
 def health():
 
     return {
         "status": "healthy",
-        "app": "SMART MOMENTUM PRO",
-        "version": "3.0",
-        "time": datetime.now(
-            timezone.utc
-        ).isoformat(),
+        "version": APP_VERSION,
         "live_trading": False,
         "paper_trading": True
     }
 
 
-# ==========================================
-# VERSION
-# ==========================================
+# =====================================
+# VERSION DEBUG
+# =====================================
 
-@app.get("/version")
-def version():
+@app.get("/debug/version")
+def debug_version():
 
     return {
         "app": "SMART MOMENTUM PRO",
-        "version": "3.0",
-        "market": "BOTH",
-        "stocks": len(WATCHLIST),
-        "opening_range": "09:15-09:25",
-        "trade_risk": TRADE_RISK,
-        "daily_max_loss": DAILY_MAX_LOSS,
-        "live_trading": False
+        "version": APP_VERSION,
+        "main_py": "V3.0",
+        "time": datetime.now(timezone.utc).isoformat()
     }
 
 
-# ==========================================
+# =====================================
 # ANGEL ONE STATUS
-# ==========================================
+# =====================================
 
 @app.get("/angel/status")
-def angel_status_api():
+def angel_api_status():
 
-    try:
-
-        return angel_data.angel_status()
-
-    except Exception as error:
+    if not ANGEL_MODULE_READY:
 
         return {
             "status": "error",
-            "message": str(error)
+            "module_loaded": False,
+            "import_error": ANGEL_IMPORT_ERROR
+        }
+
+    try:
+
+        return {
+            "status": "success",
+            "module_loaded": True,
+            "credentials_configured":
+                angel_data.credentials_ready(),
+            "angel_session": angel_data.angel_status()
+        }
+
+    except Exception as exc:
+
+        return {
+            "status": "error",
+            "status_check_error": str(exc)
         }
 
 
-# ==========================================
+# =====================================
 # ANGEL ONE LOGIN TEST
-# ==========================================
+# =====================================
 
 @app.get("/angel/login-test")
 def angel_login_test():
 
+    if not ANGEL_MODULE_READY:
+
+        return {
+            "status": "error",
+            "reason": ANGEL_IMPORT_ERROR
+        }
+
     try:
 
-        angel_data.angel_login()
+        if not angel_data.credentials_ready():
+
+            return {
+                "status": "error",
+                "reason": "Angel credentials missing"
+            }
+
+        angel_data.angel_login(force=True)
 
         return {
             "status": "success",
             "message": "Angel One login successful"
         }
 
-    except Exception as error:
+    except Exception as exc:
 
         return {
-            "status": "error",
-            "message": str(error)
+            "status": "failed",
+            "message": str(exc)
         }
 
 
-# ==========================================
-# ANGEL ONE CONNECTION TEST
-# ==========================================
-
-@app.get("/angel/connection-test")
-def angel_connection_test_api():
-
-    try:
-
-        result = angel_data.angel_connection_test()
-
-        return {
-            "app": "SMART MOMENTUM PRO",
-            "test": "ANGEL ONE CONNECTION",
-            "result": result
-        }
-
-    except Exception as error:
-
-        return {
-            "status": "error",
-            "message": str(error)
-        }
-
-
-# ==========================================
-# ANGEL ONE NIFTY DATA TEST
-# ==========================================
+# =====================================
+# ANGEL ONE DATA TEST
+# =====================================
 
 @app.get("/angel/data-test")
 def angel_data_test():
 
-    try:
-
-        df = angel_data.get_nifty_history(days=5)
-
-        return {
-            "test": "NIFTY HISTORICAL DATA",
-            "status": (
-                "success" if not df.empty
-                else "no_data"
-            ),
-            "candles_received": len(df),
-            "latest_candle": (
-                df.tail(1).reset_index().to_dict(
-                    orient="records"
-                )[0]
-                if not df.empty else None
-            )
-        }
-
-    except Exception as error:
+    if not ANGEL_MODULE_READY:
 
         return {
             "status": "error",
-            "message": str(error)
+            "reason": ANGEL_IMPORT_ERROR
         }
 
+    results = {}
 
-# ==========================================
-# 50 STOCK WATCHLIST
-# ==========================================
+    for symbol, market in [
+        ("RELIANCE", "CASH"),
+        ("NIFTY", "NIFTY")
+    ]:
 
-@app.get("/scanner/watchlist")
-def scanner_watchlist():
+        try:
+
+            df = angel_data.get_history(
+                symbol,
+                market=market
+            )
+
+            if df is None or df.empty:
+
+                results[symbol] = {
+                    "status": "no_data"
+                }
+
+            else:
+
+                latest = df.iloc[-1]
+
+                results[symbol] = {
+                    "status": "success",
+                    "candles_received": len(df),
+                    "latest_candle": {
+                        "datetime": str(df.index[-1]),
+                        "open": float(latest["Open"]),
+                        "high": float(latest["High"]),
+                        "low": float(latest["Low"]),
+                        "close": float(latest["Close"]),
+                        "volume": float(latest["Volume"])
+                    }
+                }
+
+        except Exception as exc:
+
+            results[symbol] = {
+                "status": "error",
+                "message": str(exc)
+            }
 
     return {
-        "status": "success",
-        "total_stocks": len(WATCHLIST),
-        "stocks": WATCHLIST
+        "test": "Angel One Market Data",
+        "results": results
     }
 
 
-# ==========================================
-# SINGLE STOCK HISTORICAL DATA TEST
-# ==========================================
+# =====================================
+# NETWORK DIAGNOSTIC
+# =====================================
 
-@app.get("/scanner/stock-data/{symbol}")
-def stock_data_test(symbol: str):
+@app.get("/network-test")
+def network_test():
 
-    try:
+    hosts = [
+        "apiconnect.angelone.in",
+        "apiconnect-v2.angelone.in"
+    ]
 
-        df = angel_data.get_history(
-            symbol,
-            market="CASH",
-            days=5
-        )
+    results = {}
 
-        return {
-            "symbol": symbol.upper(),
-            "status": (
-                "success" if not df.empty
-                else "no_data"
-            ),
-            "candles_received": len(df),
-            "latest_candle": (
-                df.tail(1).reset_index().to_dict(
-                    orient="records"
-                )[0]
-                if not df.empty else None
+    for host in hosts:
+
+        result = {
+            "dns": "not_tested",
+            "addresses": [],
+            "tcp_443": [],
+            "tls": []
+        }
+
+        try:
+
+            addresses = socket.getaddrinfo(
+                host,
+                443,
+                type=socket.SOCK_STREAM
             )
-        }
 
-    except Exception as error:
+            result["dns"] = "success"
 
-        return {
-            "status": "error",
-            "symbol": symbol.upper(),
-            "message": str(error)
-        }
+            for family, socktype, proto, canonname, sockaddr in addresses:
+
+                ip = sockaddr[0]
+
+                if ip in result["addresses"]:
+                    continue
+
+                result["addresses"].append(ip)
+
+                family_name = (
+                    "IPv6"
+                    if family == socket.AF_INET6
+                    else "IPv4"
+                )
+
+                try:
+
+                    with socket.socket(
+                        family,
+                        socktype,
+                        proto
+                    ) as raw:
+
+                        raw.settimeout(6)
+                        raw.connect(sockaddr)
+
+                        result["tcp_443"].append({
+                            "ip": ip,
+                            "family": family_name,
+                            "status": "success"
+                        })
+
+                        context = ssl.create_default_context()
+
+                        with context.wrap_socket(
+                            raw,
+                            server_hostname=host
+                        ) as secure:
+
+                            result["tls"].append({
+                                "ip": ip,
+                                "status": "success",
+                                "version": secure.version()
+                            })
+
+                except Exception as exc:
+
+                    result["tcp_443"].append({
+                        "ip": ip,
+                        "family": family_name,
+                        "status": "failed",
+                        "error": str(exc)
+                    })
+
+        except Exception as exc:
+
+            result["dns"] = "failed"
+            result["error"] = str(exc)
+
+        results[host] = result
+
+    return {
+        "app": "SMART MOMENTUM PRO",
+        "test": "RAILWAY NETWORK DIAGNOSTIC",
+        "results": results
+    }
 
 
-# ==========================================
+# =====================================
 # TOP 5 SCANNER
-# ==========================================
+# =====================================
 
 @app.get("/scanner/top5")
 def scanner_top5():
 
-    try:
-
-        return scan_top5()
-
-    except Exception as error:
+    if not AI_MODULE_READY:
 
         return {
             "status": "error",
-            "message": str(error)
+            "reason": AI_IMPORT_ERROR
+        }
+
+    try:
+
+        result = scan_top5()
+
+        return {
+            "app": "SMART MOMENTUM PRO",
+            "version": APP_VERSION,
+            "mode": "PAPER_TRADING",
+            "live_trading": False,
+            "result": result
+        }
+
+    except Exception as exc:
+
+        return {
+            "status": "error",
+            "reason": str(exc)
         }
 
 
-# ==========================================
-# GENERAL SIGNALS
-# ==========================================
+# =====================================
+# PAPER TRADING SIGNALS
+# =====================================
 
 @app.get("/signals")
 def signals():
 
-    try:
-
-        return scan_top5()
-
-    except Exception as error:
-
-        return {
-            "status": "error",
-            "message": str(error)
-        }
-
-
-# ==========================================
-# ORB SIGNAL
-# ==========================================
-
-@app.get("/orb-signal")
-def orb_signal():
-
-    try:
-
-        return scan_orb()
-
-    except Exception as error:
-
-        return {
-            "status": "error",
-            "strategy": "ORB AI",
-            "message": str(error)
-        }
-
-
-# ==========================================
-# BACKTESTING
-# ==========================================
-
-@app.get("/backtest")
-def run_backtest(
-    days: int = Query(default=30, ge=1, le=90)
-):
-
-    try:
-
-        result = backtest_orb(days=days)
-
-        return {
-            "app": "SMART MOMENTUM PRO",
-            "version": "3.0",
-            "mode": "BACKTEST",
-            "days": days,
-            "live_trading": False,
-            "result": result
-        }
-
-    except Exception as error:
-
-        return {
-            "status": "error",
-            "message": str(error),
-            "traceback": traceback.format_exc()
-        }
-
-
-# ==========================================
-# PAPER TRADING
-# ==========================================
-
-@app.get("/paper")
-def paper_trading():
-
-    try:
-
-        result = paper_trade_scan()
-
-        return {
-            "app": "SMART MOMENTUM PRO",
-            "mode": "PAPER TRADING",
-            "live_trading": False,
-            "trade_risk": TRADE_RISK,
-            "daily_max_loss": DAILY_MAX_LOSS,
-            "result": result
-        }
-
-    except Exception as error:
-
-        return {
-            "status": "error",
-            "message": str(error)
-        }
-
-
-# ==========================================
-# API INFORMATION
-# ==========================================
-
-@app.get("/api-info")
-def api_info():
-
     return {
-        "app": "SMART MOMENTUM PRO",
-        "version": "3.0",
-        "endpoints": [
-            "/",
-            "/dashboard",
-            "/health",
-            "/version",
-            "/angel/status",
-            "/angel/login-test",
-            "/angel/connection-test",
-            "/angel/data-test",
-            "/scanner/watchlist",
-            "/scanner/stock-data/RELIANCE",
-            "/scanner/top5",
-            "/signals",
-            "/orb-signal",
-            "/backtest?days=30",
-            "/paper",
-            "/docs"
-        ]
+        "status": "ready",
+        "mode": "PAPER_TRADING",
+        "live_trading": False,
+        "trade_risk": 200,
+        "daily_loss_limit": 500,
+        "signals": []
     }
 
 
-# ==========================================
-# END OF MAIN.PY V3.0
-# ==========================================
+# =====================================
+# PWA MANIFEST
+# =====================================
+
+@app.get("/manifest.webmanifest")
+def manifest():
+
+    manifest_file = STATIC_DIR / "manifest.webmanifest"
+
+    if manifest_file.exists():
+        return FileResponse(
+            manifest_file,
+            media_type="application/manifest+json"
+        )
+
+    return {
+        "name": "SMART MOMENTUM PRO",
+        "short_name": "SMART MOMENTUM",
+        "start_url": "/dashboard",
+        "display": "standalone",
+        "background_color": "#080d18",
+        "theme_color": "#080d18"
+    }
+
+
+# =====================================
+# SERVICE WORKER
+# =====================================
+
+@app.get("/sw.js")
+def service_worker():
+
+    sw_file = STATIC_DIR / "sw.js"
+
+    if sw_file.exists():
+        return FileResponse(
+            sw_file,
+            media_type="application/javascript"
+        )
+
+    return {
+        "status": "not_found",
+        "message": "Service worker not installed"
+    }
