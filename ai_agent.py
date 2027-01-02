@@ -1,596 +1,617 @@
 
-from datetime import datetime, time
-from zoneinfo import ZoneInfo
-
 import pandas as pd
-
-from angel_data import get_history, WATCHLIST
-
-
-IST = ZoneInfo("Asia/Kolkata")
+import numpy as np
+from datetime import time
+from angel_data import get_history
 
 # =====================================
-# CONFIGURATION
+# SMART MOMENTUM PRO V2.0
+# ORB AI STRATEGY
 # =====================================
 
-MARKET_OPEN = time(9, 15)
-MARKET_CLOSE = time(15, 30)
+APP_NAME = "SMART MOMENTUM PRO"
+VERSION = "2.0"
 
-MAX_CANDLE_AGE_MINUTES = 15
-MAX_FUTURE_CANDLE_MINUTES = 2
+DAILY_MAX_LOSS = 500
+TRADE_RISK = 200
+MAX_TRADES_PER_DAY = 2
 
-MAX_STOCKS = 5
+LIVE_TRADING = False
+PAPER_TRADING = True
+
+ORB10_TIME = time(9, 25)
+ORB15_TIME = time(9, 30)
+ENTRY_END = time(11, 0)
+
+EMA_FAST = 9
+EMA_SLOW = 21
+VOLUME_FACTOR = 1.2
+
+# Temporary paper-trading memory.
+# Railway restart will reset this.
+PAPER_BOOK = {
+    "date": None,
+    "trades": [],
+    "position": None,
+    "daily_points": 0.0
+}
 
 
 # =====================================
-# MARKET SESSION DETECTION
+# INDICATORS
 # =====================================
 
-def get_market_session():
+def prepare_data(df):
 
-    now = datetime.now(IST)
+    if df is None or df.empty:
+        return pd.DataFrame()
 
-    current_time = now.time()
+    df = df.copy()
 
-    if now.weekday() >= 5:
+    df.columns = [str(c).capitalize() for c in df.columns]
 
-        status = "WEEKEND"
-        is_open = False
+    required = ["Open", "High", "Low", "Close", "Volume"]
 
-    elif current_time < MARKET_OPEN:
+    if not all(c in df.columns for c in required):
+        return pd.DataFrame()
 
-        status = "PRE_MARKET"
-        is_open = False
+    df = df[required].copy()
 
-    elif current_time <= MARKET_CLOSE:
+    df.index = pd.to_datetime(df.index)
 
-        status = "MARKET_SESSION"
-        is_open = True
+    if df.index.tz is not None:
+        df.index = df.index.tz_convert("Asia/Kolkata")
 
-    else:
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
 
-        status = "MARKET_CLOSED"
-        is_open = False
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna()
+
+    df["EMA9"] = df["Close"].ewm(
+        span=EMA_FAST, adjust=False
+    ).mean()
+
+    df["EMA21"] = df["Close"].ewm(
+        span=EMA_SLOW, adjust=False
+    ).mean()
+
+    typical = (
+        df["High"] + df["Low"] + df["Close"]
+    ) / 3
+
+    date_groups = df.index.date
+
+    cumulative_pv = (
+        typical * df["Volume"]
+    ).groupby(date_groups).cumsum()
+
+    cumulative_volume = (
+        df["Volume"]
+    ).groupby(date_groups).cumsum()
+
+    df["VWAP"] = (
+        cumulative_pv /
+        cumulative_volume.replace(0, np.nan)
+    )
+
+    df["AVG_VOLUME"] = (
+        df["Volume"].rolling(20).mean()
+    )
+
+    return df
+
+
+# =====================================
+# MARKET CONFIRMATION
+# =====================================
+
+def market_confirmation(row, direction):
+
+    if direction == "BUY CE":
+
+        return (
+            row["Close"] > row["VWAP"]
+            and row["EMA9"] > row["EMA21"]
+        )
+
+    if direction == "BUY PE":
+
+        return (
+            row["Close"] < row["VWAP"]
+            and row["EMA9"] < row["EMA21"]
+        )
+
+    return False
+
+
+def volume_confirmation(row):
+
+    avg = row.get("AVG_VOLUME", 0)
+
+    if pd.isna(avg) or avg <= 0:
+        return False
+
+    return row["Volume"] >= avg * VOLUME_FACTOR
+
+
+# =====================================
+# ORB RANGE
+# =====================================
+
+def get_opening_range(day_data, minutes):
+
+    cutoff = (
+        ORB10_TIME if minutes == 10
+        else ORB15_TIME
+    )
+
+    opening = day_data[
+        day_data.index.time < cutoff
+    ]
+
+    if opening.empty:
+        return None
 
     return {
-        "status": status,
-        "is_open": is_open,
-        "date": now.strftime("%Y-%m-%d"),
-        "time_ist": now.strftime("%H:%M:%S"),
-        "timezone": "Asia/Kolkata"
+        "high": float(opening["High"].max()),
+        "low": float(opening["Low"].min())
     }
 
 
 # =====================================
-# CANDLE FRESHNESS VALIDATION
+# STRATEGY A: 10 MIN ORB
 # =====================================
 
-def get_candle_age(df):
+def strategy_orb10(day_data):
 
-    if df is None or df.empty:
+    levels = get_opening_range(day_data, 10)
+
+    if levels is None:
         return None
 
-    latest_time = pd.Timestamp(df.index[-1])
-
-    if latest_time.tzinfo is None:
-
-        latest_time = latest_time.tz_localize(IST)
-
-    else:
-
-        latest_time = latest_time.tz_convert(IST)
-
-    now = pd.Timestamp.now(tz=IST)
-
-    age = (
-        now - latest_time
-    ).total_seconds() / 60
-
-    return round(float(age), 2)
-
-
-def is_fresh_data(df):
-
-    age = get_candle_age(df)
-
-    if age is None:
-        return False
-
-    if age < -MAX_FUTURE_CANDLE_MINUTES:
-        return False
-
-    if age > MAX_CANDLE_AGE_MINUTES:
-        return False
-
-    return True
-
-
-# =====================================
-# RSI CALCULATION
-# =====================================
-
-def calculate_rsi(close, period=14):
-
-    delta = close.diff()
-
-    gain = delta.clip(lower=0)
-
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(
-        alpha=1 / period,
-        adjust=False
-    ).mean()
-
-    avg_loss = loss.ewm(
-        alpha=1 / period,
-        adjust=False
-    ).mean()
-
-    rs = avg_gain / avg_loss.replace(
-        0, float("nan")
+    return check_breakout(
+        day_data,
+        levels,
+        "ORB10",
+        ORB10_TIME
     )
 
-    rsi = 100 - (100 / (1 + rs))
-
-    return rsi.fillna(50)
-
 
 # =====================================
-# ATR CALCULATION
+# STRATEGY B: 15 MIN ORB
 # =====================================
 
-def calculate_atr(df, period=14):
+def strategy_orb15(day_data):
 
-    high = df["High"]
+    levels = get_opening_range(day_data, 15)
 
-    low = df["Low"]
-
-    close = df["Close"]
-
-    previous_close = close.shift(1)
-
-    tr = pd.concat([
-        high - low,
-        (high - previous_close).abs(),
-        (low - previous_close).abs()
-    ], axis=1).max(axis=1)
-
-    atr = tr.ewm(
-        alpha=1 / period,
-        adjust=False
-    ).mean()
-
-    return float(atr.iloc[-1])
-
-
-# =====================================
-# VWAP CALCULATION
-# =====================================
-
-def calculate_vwap(df):
-
-    typical_price = (
-        df["High"] +
-        df["Low"] +
-        df["Close"]
-    ) / 3
-
-    volume = df["Volume"]
-
-    total_volume = volume.sum()
-
-    if total_volume <= 0:
+    if levels is None:
         return None
 
-    vwap = (
-        (typical_price * volume).sum()
-        / total_volume
+    return check_breakout(
+        day_data,
+        levels,
+        "ORB15",
+        ORB15_TIME
     )
 
-    return float(vwap)
+
+# =====================================
+# BREAKOUT CHECK
+# =====================================
+
+def check_breakout(day_data, levels, strategy, start_time):
+
+    eligible = day_data[
+        (day_data.index.time >= start_time)
+        & (day_data.index.time <= ENTRY_END)
+    ]
+
+    for timestamp, row in eligible.iterrows():
+
+        if not volume_confirmation(row):
+            continue
+
+        direction = None
+
+        if row["Close"] > levels["high"]:
+            direction = "BUY CE"
+
+        elif row["Close"] < levels["low"]:
+            direction = "BUY PE"
+
+        if direction is None:
+            continue
+
+        if not market_confirmation(row, direction):
+            continue
+
+        return {
+            "strategy": strategy,
+            "signal": direction,
+            "entry_time": str(timestamp),
+            "entry": float(row["Close"]),
+            "orb_high": levels["high"],
+            "orb_low": levels["low"],
+            "stop_loss": (
+                levels["low"]
+                if direction == "BUY CE"
+                else levels["high"]
+            ),
+            "status": "PAPER_SIGNAL"
+        }
+
+    return None
 
 
 # =====================================
-# NIFTY MARKET DIRECTION
+# STRATEGY C: BREAKOUT + RETEST
 # =====================================
 
-def get_market_direction():
+def strategy_retest(day_data):
 
-    try:
+    levels = get_opening_range(day_data, 15)
 
-        df = get_history("^NSEI", "NIFTY")
+    if levels is None:
+        return None
 
-        if df is None or len(df) < 30:
+    eligible = day_data[
+        (day_data.index.time >= ORB15_TIME)
+        & (day_data.index.time <= ENTRY_END)
+    ]
 
-            return {
-                "direction": "NO DATA",
-                "reason": "Insufficient NIFTY candles"
-            }
+    breakout = None
 
-        df = df.dropna()
+    for timestamp, row in eligible.iterrows():
 
-        if not is_fresh_data(df):
+        if breakout is None:
 
-            return {
-                "direction": "NO DATA",
-                "reason": "NIFTY candle is stale",
-                "candle_age_minutes": get_candle_age(df)
-            }
+            if row["Close"] > levels["high"]:
+                if market_confirmation(row, "BUY CE"):
+                    breakout = "BUY CE"
 
-        close = df["Close"]
+            elif row["Close"] < levels["low"]:
+                if market_confirmation(row, "BUY PE"):
+                    breakout = "BUY PE"
 
-        ema9 = close.ewm(
-            span=9,
-            adjust=False
-        ).mean().iloc[-1]
+            continue
 
-        ema21 = close.ewm(
-            span=21,
-            adjust=False
-        ).mean().iloc[-1]
+        if breakout == "BUY CE":
 
-        last = float(close.iloc[-1])
+            if (
+                row["Low"] <= levels["high"]
+                and row["Close"] > levels["high"]
+                and market_confirmation(row, "BUY CE")
+                and volume_confirmation(row)
+            ):
 
-        if last > ema9 > ema21:
+                return {
+                    "strategy": "RETEST",
+                    "signal": "BUY CE",
+                    "entry_time": str(timestamp),
+                    "entry": float(row["Close"]),
+                    "orb_high": levels["high"],
+                    "orb_low": levels["low"],
+                    "stop_loss": levels["low"],
+                    "status": "PAPER_SIGNAL"
+                }
 
-            direction = "BULLISH"
+        elif breakout == "BUY PE":
 
-        elif last < ema9 < ema21:
+            if (
+                row["High"] >= levels["low"]
+                and row["Close"] < levels["low"]
+                and market_confirmation(row, "BUY PE")
+                and volume_confirmation(row)
+            ):
 
-            direction = "BEARISH"
+                return {
+                    "strategy": "RETEST",
+                    "signal": "BUY PE",
+                    "entry_time": str(timestamp),
+                    "entry": float(row["Close"]),
+                    "orb_high": levels["high"],
+                    "orb_low": levels["low"],
+                    "stop_loss": levels["high"],
+                    "status": "PAPER_SIGNAL"
+                }
 
+    return None
+
+
+# =====================================
+# STRATEGY D: AI FILTER
+# =====================================
+
+def strategy_d(day_data):
+
+    candidates = []
+
+    for function in (
+        strategy_orb10,
+        strategy_orb15,
+        strategy_retest
+    ):
+
+        result = function(day_data)
+
+        if result:
+            candidates.append(result)
+
+    if not candidates:
+        return None
+
+    # Earliest valid entry is selected.
+    # No multiple simultaneous positions.
+    candidates.sort(
+        key=lambda x: x["entry_time"]
+    )
+
+    selected = candidates[0]
+
+    selected["all_strategies_checked"] = [
+        "ORB10",
+        "ORB15",
+        "RETEST"
+    ]
+
+    return selected
+
+
+# =====================================
+# LIVE MARKET SIGNAL
+# =====================================
+
+def get_nifty_data():
+
+    raw = get_history("^NSEI", "NIFTY")
+
+    return prepare_data(raw)
+
+
+def scan_orb():
+
+    df = get_nifty_data()
+
+    if df.empty:
+        return {
+            "status": "no_trade",
+            "reason": "NIFTY data unavailable"
+        }
+
+    today = df.index[-1].date()
+
+    day_data = df[
+        df.index.date == today
+    ]
+
+    signal = strategy_d(day_data)
+
+    if signal is None:
+        return {
+            "status": "no_trade",
+            "strategy": "ORB AI D",
+            "reason": "No confirmed ORB breakout",
+            "paper_trading": True
+        }
+
+    return {
+        "status": "paper_signal",
+        "strategy": "ORB AI D",
+        "market": "NIFTY",
+        "signal": signal,
+        "trade_risk_rupees": TRADE_RISK,
+        "daily_loss_limit_rupees": DAILY_MAX_LOSS,
+        "live_trading": False
+    }
+
+
+# =====================================
+# BACKTESTING
+# =====================================
+
+def backtest_orb(days=30):
+
+    df = get_nifty_data()
+
+    if df.empty:
+        return {"status": "error", "reason": "No candle data"}
+
+    results = []
+
+    dates = sorted(set(df.index.date))[-days:]
+
+    for day in dates:
+
+        day_data = df[
+            df.index.date == day
+        ]
+
+        signal = strategy_d(day_data)
+
+        if signal is None:
+            continue
+
+        entry = signal["entry"]
+        stop = signal["stop_loss"]
+
+        if signal["signal"] == "BUY CE":
+            risk_points = entry - stop
         else:
+            risk_points = stop - entry
 
-            direction = "SIDEWAYS"
+        if risk_points <= 0:
+            continue
 
-        return {
-            "direction": direction,
-            "nifty_close": round(last, 2),
-            "ema9": round(float(ema9), 2),
-            "ema21": round(float(ema21), 2),
-            "candle_age_minutes": get_candle_age(df)
-        }
+        future = day_data[
+            day_data.index >
+            pd.Timestamp(signal["entry_time"])
+        ]
 
-    except Exception as e:
+        target = (
+            entry + risk_points * 1.5
+            if signal["signal"] == "BUY CE"
+            else entry - risk_points * 1.5
+        )
 
-        return {
-            "direction": "NO DATA",
-            "error": str(e)
-        }
+        exit_price = float(future.iloc[-1]["Close"]) if not future.empty else entry
+        exit_reason = "DAY_END"
+
+        for _, candle in future.iterrows():
+
+            if signal["signal"] == "BUY CE":
+
+                if candle["Low"] <= stop:
+                    exit_price = stop
+                    exit_reason = "STOP_LOSS"
+                    break
+
+                if candle["High"] >= target:
+                    exit_price = target
+                    exit_reason = "TARGET"
+                    break
+
+            else:
+
+                if candle["High"] >= stop:
+                    exit_price = stop
+                    exit_reason = "STOP_LOSS"
+                    break
+
+                if candle["Low"] <= target:
+                    exit_price = target
+                    exit_reason = "TARGET"
+                    break
+
+        points = (
+            exit_price - entry
+            if signal["signal"] == "BUY CE"
+            else entry - exit_price
+        )
+
+        results.append({
+            "date": str(day),
+            "strategy": signal["strategy"],
+            "signal": signal["signal"],
+            "entry": round(entry, 2),
+            "exit": round(exit_price, 2),
+            "points": round(points, 2),
+            "exit_reason": exit_reason
+        })
+
+    wins = sum(1 for x in results if x["points"] > 0)
+    losses = sum(1 for x in results if x["points"] <= 0)
+
+    total_points = sum(x["points"] for x in results)
+
+    return {
+        "status": "success",
+        "mode": "UNDERLYING_INDEX_BACKTEST",
+        "days_tested": len(dates),
+        "trades": len(results),
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(
+            wins / len(results) * 100, 2
+        ) if results else 0,
+        "total_nifty_points": round(total_points, 2),
+        "results": results
+    }
 
 
 # =====================================
-# AI MOMENTUM SCANNER V4
+# PAPER TRADING
+# =====================================
+
+def paper_trade_scan():
+
+    global PAPER_BOOK
+
+    df = get_nifty_data()
+
+    if df.empty:
+        return {"status": "error", "reason": "No NIFTY data"}
+
+    today = str(df.index[-1].date())
+
+    if PAPER_BOOK["date"] != today:
+
+        PAPER_BOOK = {
+            "date": today,
+            "trades": [],
+            "position": None,
+            "daily_points": 0.0
+        }
+
+    if len(PAPER_BOOK["trades"]) >= MAX_TRADES_PER_DAY:
+        return {
+            "status": "daily_trade_limit",
+            "trades": PAPER_BOOK["trades"]
+        }
+
+    if PAPER_BOOK["position"] is not None:
+        return {
+            "status": "position_open",
+            "position": PAPER_BOOK["position"]
+        }
+
+    if PAPER_BOOK["daily_points"] <= -20:
+        return {
+            "status": "risk_stop",
+            "reason": "Paper loss safety threshold reached"
+        }
+
+    day_data = df[
+        df.index.date == df.index[-1].date()
+    ]
+
+    signal = strategy_d(day_data)
+
+    if signal is None:
+        return {"status": "waiting_for_signal"}
+
+    if any(
+        t["entry_time"] == signal["entry_time"]
+        for t in PAPER_BOOK["trades"]
+    ):
+        return {"status": "signal_already_processed"}
+
+    PAPER_BOOK["position"] = {
+        **signal,
+        "mode": "PAPER_ONLY"
+    }
+
+    return {
+        "status": "paper_entry",
+        "position": PAPER_BOOK["position"],
+        "message": "Virtual trade only. No broker order placed."
+    }
+
+
+# =====================================
+# EXISTING MAIN.PY COMPATIBILITY
 # =====================================
 
 def scan_top5():
 
-    session = get_market_session()
-
-    # =================================
-    # MARKET CLOSED PROTECTION
-    # =================================
-
-    if not session["is_open"]:
-
-        return {
-            "status": "market_closed",
-            "strategy": "SMART MOMENTUM PRO V4",
-            "reason": "NSE market session is not active",
-            "market_session": session,
-            "stocks_scanned": 0,
-            "valid_signals": 0,
-            "top5": []
-        }
-
-    # =================================
-    # NIFTY DIRECTION
-    # =================================
-
-    market = get_market_direction()
-
-    if market["direction"] == "NO DATA":
-
-        return {
-            "status": "no_trade",
-            "reason": "NIFTY live data unavailable or stale",
-            "strategy": "SMART MOMENTUM PRO V4",
-            "market_session": session,
-            "market": market,
-            "stocks_scanned": 0,
-            "valid_signals": 0,
-            "top5": []
-        }
-
-    results = []
-
-    diagnostics = {
-
-        "total_stocks": len(WATCHLIST),
-
-        "data_unavailable": 0,
-
-        "insufficient_candles": 0,
-
-        "stale_data": 0,
-
-        "invalid_volume": 0,
-
-        "indicator_failed": 0,
-
-        "market_not_bullish": 0,
-
-        "conditions_not_met": 0,
-
-        "valid_buy_signals": 0
-    }
-
-    # =================================
-    # STOCK SCANNING
-    # =================================
-
-    for symbol in WATCHLIST:
-
-        try:
-
-            df = get_history(symbol, "CASH")
-
-            if df is None or len(df) == 0:
-
-                diagnostics["data_unavailable"] += 1
-                continue
-
-            required = [
-                "Open",
-                "High",
-                "Low",
-                "Close",
-                "Volume"
-            ]
-
-            if not all(
-                column in df.columns
-                for column in required
-            ):
-
-                diagnostics["data_unavailable"] += 1
-                continue
-
-            df = df[required].copy().dropna()
-
-            if len(df) < 30:
-
-                diagnostics["insufficient_candles"] += 1
-                continue
-
-            # Live candle validation
-
-            if not is_fresh_data(df):
-
-                diagnostics["stale_data"] += 1
-                continue
-
-            close = df["Close"]
-
-            volume = df["Volume"]
-
-            last = df.iloc[-1]
-
-            if last["Close"] <= 0:
-
-                diagnostics["invalid_volume"] += 1
-                continue
-
-            if last["Volume"] <= 0:
-
-                diagnostics["invalid_volume"] += 1
-                continue
-
-            # EMA 9 / EMA 21
-
-            ema9_series = close.ewm(
-                span=9,
-                adjust=False
-            ).mean()
-
-            ema21_series = close.ewm(
-                span=21,
-                adjust=False
-            ).mean()
-
-            ema9 = float(ema9_series.iloc[-1])
-
-            ema21 = float(ema21_series.iloc[-1])
-
-            # RSI
-
-            rsi = float(
-                calculate_rsi(close).iloc[-1]
-            )
-
-            # VWAP
-
-            vwap = calculate_vwap(df)
-
-            if vwap is None:
-
-                diagnostics["indicator_failed"] += 1
-                continue
-
-            # ATR
-
-            atr = calculate_atr(df)
-
-            if pd.isna(atr) or atr <= 0:
-
-                diagnostics["indicator_failed"] += 1
-                continue
-
-            # Momentum
-
-            momentum = (
-                (close.iloc[-1] / close.iloc[-4]) - 1
-            ) * 100
-
-            # Volume ratio
-
-            avg_volume = volume.iloc[-21:-1].mean()
-
-            if pd.isna(avg_volume) or avg_volume <= 0:
-
-                diagnostics["invalid_volume"] += 1
-                continue
-
-            volume_ratio = (
-                float(last["Volume"]) /
-                float(avg_volume)
-            )
-
-            # =================================
-            # BUY CONDITIONS
-            # =================================
-
-            trend_ok = (
-                close.iloc[-1] > ema9 > ema21
-            )
-
-            vwap_ok = (
-                close.iloc[-1] > vwap
-            )
-
-            rsi_ok = (
-                50 <= rsi <= 75
-            )
-
-            momentum_ok = (
-                momentum > 0
-            )
-
-            volume_ok = (
-                volume_ratio >= 1.2
-            )
-
-            market_ok = (
-                market["direction"] == "BULLISH"
-            )
-
-            if not market_ok:
-
-                diagnostics["market_not_bullish"] += 1
-                continue
-
-            if not all([
-                trend_ok,
-                vwap_ok,
-                rsi_ok,
-                momentum_ok,
-                volume_ok
-            ]):
-
-                diagnostics["conditions_not_met"] += 1
-                continue
-
-            # =================================
-            # ENTRY / SL / TARGET
-            # =================================
-
-            entry = float(last["Close"])
-
-            stop_loss = entry - (1.5 * atr)
-
-            target = entry + (3.0 * atr)
-
-            risk = entry - stop_loss
-
-            reward = target - entry
-
-            risk_reward = reward / risk
-
-            # =================================
-            # SIGNAL SCORE
-            # =================================
-
-            score = (
-                momentum * 2
-                + volume_ratio * 3
-                + (rsi - 50) * 0.2
-            )
-
-            results.append({
-
-                "symbol": symbol,
-
-                "signal": "BUY WATCH",
-
-                "entry": round(entry, 2),
-
-                "stop_loss": round(stop_loss, 2),
-
-                "target": round(target, 2),
-
-                "risk_reward": round(
-                    risk_reward, 2
-                ),
-
-                "atr": round(atr, 2),
-
-                "price": round(entry, 2),
-
-                "momentum_percent": round(
-                    float(momentum), 2
-                ),
-
-                "volume_ratio": round(
-                    float(volume_ratio), 2
-                ),
-
-                "ema9": round(ema9, 2),
-
-                "ema21": round(ema21, 2),
-
-                "vwap": round(vwap, 2),
-
-                "rsi": round(rsi, 2),
-
-                "score": round(float(score), 2)
-
-            })
-
-            diagnostics["valid_buy_signals"] += 1
-
-        except Exception:
-
-            diagnostics["indicator_failed"] += 1
-            continue
-
-    # =================================
-    # TOP 5 RANKING
-    # =================================
-
-    results.sort(
-        key=lambda x: x["score"],
-        reverse=True
-    )
-
-    top5 = results[:MAX_STOCKS]
+    result = scan_orb()
 
     return {
-
-        "status": "success" if top5 else "no_trade",
-
-        "strategy": "SMART MOMENTUM PRO V4",
-
-        "market_session": session,
-
-        "market": market,
-
-        "stocks_scanned": len(WATCHLIST),
-
-        "valid_signals": len(results),
-
-        "diagnostics": diagnostics,
-
-        "top5": top5
-
+        "status": result.get("status", "no_trade"),
+        "strategy": "ORB AI D",
+        "market": {
+            "direction": "ORB",
+            "instrument": "NIFTY"
+        },
+        "stocks_scanned": 1,
+        "valid_signals": 1 if result.get("status") == "paper_signal" else 0,
+        "diagnostics": result,
+        "top5": (
+            [result["signal"]]
+            if result.get("status") == "paper_signal"
+            else []
+        )
     }
