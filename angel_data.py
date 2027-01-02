@@ -7,8 +7,7 @@ Required Railway variables:
   ANGEL_TOTP_SECRET
 
 Optional:
-  ANGEL_API_BASE_URL (defaults to IPv4/IPv6 endpoint because this app is
-                      registered with Angel One using IPv6)
+  ANGEL_API_BASE_URL (defaults to the standard Angel One API endpoint)
   ANGEL_LOCAL_IP, ANGEL_PUBLIC_IP, ANGEL_MAC_ADDRESS
 
 This module only logs in and reads market data. It does not place orders.
@@ -27,7 +26,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 APP_NAME = "SMART MOMENTUM PRO"
-DEFAULT_API_BASE_URL = "https://apiconnect-v2.angelone.in"
+DEFAULT_API_BASE_URL = "https://apiconnect.angelone.in"
 API_BASE_URL = os.getenv("ANGEL_API_BASE_URL", DEFAULT_API_BASE_URL).strip().rstrip("/")
 IST = ZoneInfo("Asia/Kolkata")
 CONNECT_TIMEOUT = float(os.getenv("ANGEL_CONNECT_TIMEOUT", "20"))
