@@ -1,243 +1,182 @@
 
 import os
-import logging
 import math
-from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, time
+from threading import Lock
 
 import pandas as pd
-
 import angel_data
 
 
-# ==================================================
+# ==========================================
 # SMART MOMENTUM PRO V3.0
-# ==================================================
+# ==========================================
 
 APP_NAME = "SMART MOMENTUM PRO"
 VERSION = "3.0"
 
-IST = ZoneInfo("Asia/Kolkata")
-
-MAX_STOCKS = 50
-TOP_N = 5
-
 RISK_PER_TRADE = 200.0
 DAILY_LOSS_LIMIT = 500.0
+MAX_OPEN_TRADES = 2
+MAX_DAILY_TRADES = 5
+TOP_N = 5
 
-REWARD_RATIO = 1.5
+LIVE_TRADING = False
+PAPER_TRADING = True
 
 ORB_START = time(9, 15)
 ORB_END = time(9, 25)
 
-MARKET_START = time(9, 15)
-MARKET_END = time(15, 30)
+EMA_FAST = 9
+EMA_SLOW = 21
 
-PAPER_TRADING = True
-LIVE_TRADING = False
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("SMART_MOMENTUM_PRO")
+MIN_VOLUME_RATIO = 1.2
 
 
-# ==================================================
-# NSE 50 SYMBOL UNIVERSE
-# ==================================================
+# ==========================================
+# PAPER TRADING STORAGE
+# ==========================================
 
-NSE50_SYMBOLS = [
-    "RELIANCE",
-    "HDFCBANK",
-    "ICICIBANK",
-    "SBIN",
-    "INFY",
-    "TCS",
-    "ITC",
-    "LT",
-    "AXISBANK",
-    "KOTAKBANK",
-    "BHARTIARTL",
-    "HINDUNILVR",
-    "BAJFINANCE",
-    "BAJAJFINSV",
-    "MARUTI",
-    "M&M",
-    "TATAMOTORS",
-    "TATASTEEL",
-    "NTPC",
-    "POWERGRID",
-    "ONGC",
-    "COALINDIA",
-    "WIPRO",
-    "HCLTECH",
-    "TECHM",
-    "SUNPHARMA",
-    "DRREDDY",
-    "CIPLA",
-    "APOLLOHOSP",
-    "TITAN",
-    "ASIANPAINT",
-    "ULTRACEMCO",
-    "GRASIM",
-    "JSWSTEEL",
-    "ADANIENT",
-    "ADANIPORTS",
-    "TRENT",
-    "BEL",
-    "HAL",
-    "INDUSINDBK",
-    "SBILIFE",
-    "HDFCLIFE",
-    "EICHERMOT",
-    "HEROMOTOCO",
-    "BAJAJ-AUTO",
-    "NESTLEIND",
-    "BRITANNIA",
-    "SHRIRAMFIN",
-    "JIOFIN",
-    "ETERNAL"
-]
+_paper_lock = Lock()
+
+_paper = {
+    "date": str(datetime.now().date()),
+    "trades": [],
+    "daily_pnl": 0.0
+}
 
 
-# ==================================================
-# EXTERNAL SOURCE CONFIGURATION
-# ==================================================
+def reset_paper_if_new_day():
 
-def external_source_status():
+    today = str(datetime.now().date())
 
-    return {
-        "nse_top_gainers": {
-            "configured": bool(
-                os.getenv("NSE_TOP_GAINERS_SYMBOLS")
-            ),
-            "source": "NSE_TOP_GAINERS_SYMBOLS"
-        },
-
-        "moneycontrol_trending": {
-            "configured": bool(
-                os.getenv("MONEYCONTROL_TRENDING_SYMBOLS")
-            ),
-            "source": "MONEYCONTROL_TRENDING_SYMBOLS"
-        }
-    }
+    with _paper_lock:
+        if _paper["date"] != today:
+            _paper["date"] = today
+            _paper["trades"] = []
+            _paper["daily_pnl"] = 0.0
 
 
-def read_external_symbols(variable):
-
-    raw = os.getenv(variable, "")
-
-    return [
-        item.strip().upper()
-        for item in raw.split(",")
-        if item.strip()
-    ]
-
+# ==========================================
+# STOCK UNIVERSE
+# ==========================================
 
 def get_stock_universe():
 
-    angel_symbols = list(
-        getattr(
-            angel_data,
-            "WATCHLIST",
-            {}
-        ).keys()
+    # Angel One token mapping is the authoritative
+    # source for stocks that can currently be scanned.
+
+    available = list(angel_data.WATCHLIST.keys())
+
+    gainers = os.getenv(
+        "NSE_TOP_GAINERS_SYMBOLS", ""
     )
 
-    gainers = read_external_symbols(
-        "NSE_TOP_GAINERS_SYMBOLS"
+    trending = os.getenv(
+        "MONEYCONTROL_TRENDING_SYMBOLS", ""
     )
 
-    trending = read_external_symbols(
-        "MONEYCONTROL_TRENDING_SYMBOLS"
-    )
+    candidates = []
 
-    combined = (
-        NSE50_SYMBOLS
-        + angel_symbols
-        + gainers
-        + trending
-    )
+    for source in [gainers, trending]:
 
-    unique = list(dict.fromkeys(combined))
+        for symbol in source.split(","):
 
-    # Only stocks with valid Angel One tokens
-    # can be scanned in this version.
+            symbol = symbol.strip().upper()
 
-    supported = set(angel_symbols)
+            if symbol and symbol not in candidates:
+                candidates.append(symbol)
 
-    available = [
-        symbol
-        for symbol in unique
-        if symbol in supported
-    ]
+    # Only symbols with valid Angel One tokens
+    # can be fetched by the current angel_data.py.
 
-    return {
-        "universe": unique[:MAX_STOCKS],
-        "available": available[:MAX_STOCKS],
-        "missing_tokens": [
-            symbol
-            for symbol in unique[:MAX_STOCKS]
-            if symbol not in supported
-        ]
-    }
+    selected = []
+
+    for symbol in candidates + available:
+
+        if symbol in available and symbol not in selected:
+            selected.append(symbol)
+
+    return selected
 
 
-# ==================================================
-# DATA NORMALIZATION
-# ==================================================
+# ==========================================
+# INDICATORS
+# ==========================================
 
-def normalize_data(df):
-
-    if df is None or df.empty:
-        return None
+def add_indicators(df):
 
     df = df.copy()
 
-    required = [
-        "Open",
-        "High",
-        "Low",
-        "Close",
-        "Volume"
-    ]
+    df["EMA9"] = df["Close"].ewm(
+        span=EMA_FAST,
+        adjust=False
+    ).mean()
 
-    if not all(
-        col in df.columns
-        for col in required
-    ):
-        return None
+    df["EMA21"] = df["Close"].ewm(
+        span=EMA_SLOW,
+        adjust=False
+    ).mean()
 
-    index = pd.to_datetime(df.index)
+    df["AVG_VOLUME"] = (
+        df["Volume"].rolling(20).mean()
+    )
 
-    if index.tz is None:
-        index = index.tz_localize(IST)
-    else:
-        index = index.tz_convert(IST)
+    df["VOLUME_RATIO"] = (
+        df["Volume"] /
+        df["AVG_VOLUME"].replace(0, float("nan"))
+    )
 
-    df.index = index
+    df["ATR"] = (
+        df["High"] - df["Low"]
+    ).rolling(14).mean()
 
-    for col in required:
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce"
-        )
-
-    df = df.dropna(subset=required)
-
-    df = df.sort_index()
-
-    df = df[
-        (df["Close"] > 0)
-        & (df["Volume"] >= 0)
-    ]
+    df["VWAP"] = (
+        (
+            (df["High"] + df["Low"] + df["Close"]) / 3
+        ) * df["Volume"]
+    ).cumsum() / df["Volume"].cumsum().replace(
+        0, float("nan")
+    )
 
     return df
 
 
-# ==================================================
-# FETCH STOCK DATA
-# ==================================================
+# ==========================================
+# OPENING RANGE BREAKOUT
+# ==========================================
 
-def fetch_stock_data(symbol):
+def calculate_orb(df):
+
+    df = df.copy()
+
+    if df.empty:
+        return None
+
+    current_date = df.index[-1].date()
+
+    day = df[df.index.date == current_date]
+
+    morning = day[
+        (day.index.time >= ORB_START) &
+        (day.index.time < ORB_END)
+    ]
+
+    if len(morning) < 2:
+        return None
+
+    return {
+        "high": float(morning["High"].max()),
+        "low": float(morning["Low"].min()),
+        "date": str(current_date)
+    }
+
+
+# ==========================================
+# SIGNAL GENERATION
+# ==========================================
+
+def analyse_stock(symbol):
 
     try:
 
@@ -246,258 +185,139 @@ def fetch_stock_data(symbol):
             market="CASH"
         )
 
-        return normalize_data(df)
+        if df is None or len(df) < 30:
+            return None
 
-    except Exception as exc:
+        df = add_indicators(df)
 
-        logger.warning(
-            "%s data error: %s",
-            symbol,
-            exc
-        )
+        orb = calculate_orb(df)
 
-        return None
+        if orb is None:
+            return None
 
+        current = df.iloc[-1]
 
-# ==================================================
-# EMA AND MOMENTUM
-# ==================================================
+        price = float(current["Close"])
+        ema9 = float(current["EMA9"])
+        ema21 = float(current["EMA21"])
+        vwap = float(current["VWAP"])
 
-def add_indicators(df):
+        volume_ratio = current["VOLUME_RATIO"]
 
-    df = df.copy()
+        if pd.isna(volume_ratio):
+            return None
 
-    df["EMA9"] = (
-        df["Close"].ewm(
-            span=9,
-            adjust=False
-        ).mean()
-    )
+        volume_ratio = float(volume_ratio)
 
-    df["EMA21"] = (
-        df["Close"].ewm(
-            span=21,
-            adjust=False
-        ).mean()
-    )
+        atr = float(current["ATR"])
 
-    df["AVG_VOLUME"] = (
-        df["Volume"].rolling(
-            20,
-            min_periods=5
-        ).mean()
-    )
+        if not math.isfinite(atr) or atr <= 0:
+            return None
 
-    df["MOMENTUM"] = (
-        df["Close"].pct_change(3) * 100
-    )
+        candle_time = df.index[-1].time()
 
-    return df
+        if candle_time < ORB_END:
+            return None
 
+        if candle_time > time(15, 25):
+            return None
 
-# ==================================================
-# OPENING RANGE BREAKOUT
-# ==================================================
-
-def calculate_orb(df, trading_date=None):
-
-    if df is None or df.empty:
-        return None
-
-    if trading_date is None:
-        trading_date = df.index[-1].date()
-
-    day = df[
-        df.index.date == trading_date
-    ].copy()
-
-    if day.empty:
-        return None
-
-    day["MarketTime"] = [
-        x.time()
-        for x in day.index
-    ]
-
-    opening = day[
-        (day["MarketTime"] >= ORB_START)
-        & (day["MarketTime"] < ORB_END)
-    ]
-
-    after_opening = day[
-        (day["MarketTime"] >= ORB_END)
-        & (day["MarketTime"] <= MARKET_END)
-    ]
-
-    # Two completed 5-minute candles required.
-    if len(opening) < 2:
-        return None
-
-    if after_opening.empty:
-        return None
-
-    orb_high = float(
-        opening["High"].max()
-    )
-
-    orb_low = float(
-        opening["Low"].min()
-    )
-
-    orb_range = orb_high - orb_low
-
-    if orb_range <= 0:
-        return None
-
-    return {
-        "date": str(trading_date),
-        "orb_high": orb_high,
-        "orb_low": orb_low,
-        "orb_range": orb_range,
-        "opening_candles": len(opening),
-        "after_opening": after_opening
-    }
-
-
-# ==================================================
-# STOCK SIGNAL
-# ==================================================
-
-def analyse_stock(symbol, df):
-
-    if df is None or len(df) < 25:
-        return None
-
-    df = add_indicators(df)
-
-    latest = df.iloc[-1]
-
-    today = df.index[-1].date()
-
-    orb = calculate_orb(
-        df,
-        today
-    )
-
-    if orb is None:
-        return None
-
-    price = float(latest["Close"])
-
-    ema9 = float(latest["EMA9"])
-    ema21 = float(latest["EMA21"])
-
-    momentum = float(
-        latest["MOMENTUM"]
-    )
-
-    avg_volume = float(
-        latest["AVG_VOLUME"]
-    )
-
-    volume = float(
-        latest["Volume"]
-    )
-
-    if avg_volume <= 0:
-        return None
-
-    volume_ratio = volume / avg_volume
-
-    if price > orb["orb_high"]:
-
-        direction = "BUY"
-
-        entry = price
-
-        stop_loss = orb["orb_low"]
-
-    elif price < orb["orb_low"]:
-
-        direction = "SELL"
-
-        entry = price
-
-        stop_loss = orb["orb_high"]
-
-    else:
-
-        return None
-
-    if direction == "BUY":
+        if price <= orb["high"]:
+            return None
 
         if ema9 <= ema21:
             return None
 
-        if momentum <= 0:
+        if price <= vwap:
             return None
 
-    else:
-
-        if ema9 >= ema21:
+        if volume_ratio < MIN_VOLUME_RATIO:
             return None
 
-        if momentum >= 0:
+        # Risk-based stop distance.
+        stop_distance = max(
+            atr,
+            price * 0.002
+        )
+
+        stop_loss = price - stop_distance
+
+        target = price + (stop_distance * 2)
+
+        quantity = int(
+            RISK_PER_TRADE / stop_distance
+        )
+
+        if quantity < 1:
             return None
 
-    if volume_ratio < 1.2:
-        return None
+        actual_risk = quantity * stop_distance
 
-    risk_points = abs(
-        entry - stop_loss
-    )
+        if actual_risk > RISK_PER_TRADE:
+            return None
 
-    if risk_points <= 0:
-        return None
+        momentum = (
+            ((price - ema21) / ema21) * 100
+        )
 
-    quantity = math.floor(
-        RISK_PER_TRADE / risk_points
-    )
+        score = (
+            momentum * 10
+            + min(volume_ratio, 5) * 5
+            + min((price - orb["high"]) / orb["high"] * 100, 5) * 10
+        )
 
-    if quantity < 1:
-        return None
+        return {
 
-    actual_risk = (
-        risk_points * quantity
-    )
+            "symbol": symbol,
 
-    target = (
-        entry + REWARD_RATIO * risk_points
-        if direction == "BUY"
-        else entry - REWARD_RATIO * risk_points
-    )
+            "signal": "BUY",
 
-    # Momentum and volume ranking
-    score = (
-        abs(momentum) * 2
-        + min(volume_ratio, 5) * 5
-        + min(abs((entry - stop_loss) / entry) * 100, 5)
-    )
+            "price": round(price, 2),
 
-    return {
-        "symbol": symbol,
-        "direction": direction,
-        "entry": round(entry, 2),
-        "stop_loss": round(stop_loss, 2),
-        "target": round(target, 2),
-        "quantity": quantity,
-        "risk_amount": round(actual_risk, 2),
-        "momentum_percent": round(momentum, 2),
-        "volume_ratio": round(volume_ratio, 2),
-        "ema9": round(ema9, 2),
-        "ema21": round(ema21, 2),
-        "orb_high": round(orb["orb_high"], 2),
-        "orb_low": round(orb["orb_low"], 2),
-        "score": round(score, 2),
-        "signal": "ORB BREAKOUT"
-    }
+            "orb_high": round(orb["high"], 2),
+
+            "orb_low": round(orb["low"], 2),
+
+            "ema9": round(ema9, 2),
+
+            "ema21": round(ema21, 2),
+
+            "vwap": round(vwap, 2),
+
+            "volume_ratio": round(volume_ratio, 2),
+
+            "atr": round(atr, 2),
+
+            "stop_loss": round(stop_loss, 2),
+
+            "target": round(target, 2),
+
+            "quantity": quantity,
+
+            "risk": round(actual_risk, 2),
+
+            "score": round(score, 2),
+
+            "mode": "PAPER"
+
+        }
+
+    except Exception as exc:
+
+        return {
+            "symbol": symbol,
+            "signal": "ERROR",
+            "reason": str(exc)[:200]
+        }
 
 
-# ==================================================
-# MULTI STOCK SCANNER
-# ==================================================
+# ==========================================
+# TOP 5 SCANNER
+# ==========================================
 
-def scan_orb():
+def scan_top5():
+
+    reset_paper_if_new_day()
 
     universe = get_stock_universe()
 
@@ -505,34 +325,18 @@ def scan_orb():
 
     errors = []
 
-    for symbol in universe["available"]:
+    for symbol in universe:
 
-        df = fetch_stock_data(symbol)
+        result = analyse_stock(symbol)
 
-        if df is None:
-
-            errors.append(symbol)
-
+        if result is None:
             continue
 
-        try:
+        if result.get("signal") == "BUY":
+            results.append(result)
 
-            signal = analyse_stock(
-                symbol,
-                df
-            )
-
-            if signal:
-                results.append(signal)
-
-        except Exception as exc:
-
-            logger.exception(
-                "Analysis failed: %s",
-                symbol
-            )
-
-            errors.append(symbol)
+        elif result.get("signal") == "ERROR":
+            errors.append(result)
 
     results.sort(
         key=lambda x: x["score"],
@@ -540,353 +344,417 @@ def scan_orb():
     )
 
     return {
-        "strategy": "09:15-09:25 ORB",
-        "stocks_requested": len(universe["universe"]),
-        "stocks_with_tokens": len(universe["available"]),
-        "stocks_scanned": (
-            len(universe["available"]) - len(errors)
-        ),
-        "missing_tokens": universe["missing_tokens"],
-        "data_errors": errors,
-        "external_sources": external_source_status(),
-        "signals_found": len(results),
-        "top5": results[:TOP_N],
-        "all_signals": results,
-        "paper_trading": True
-    }
 
+        "status": "success",
 
-def scan_top5():
+        "app": APP_NAME,
 
-    result = scan_orb()
+        "version": VERSION,
 
-    return {
-        "status": (
-            "success"
-            if result["signals_found"] > 0
-            else "no_trade"
-        ),
+        "strategy": "ORB 9:15-9:25",
+
         "market": "NSE CASH",
-        "stocks_scanned": result["stocks_scanned"],
-        "top5": result["top5"],
-        "external_sources": result["external_sources"],
-        "missing_tokens": result["missing_tokens"],
-        "message": (
-            "Top 5 momentum stocks ranked"
-            if result["top5"]
-            else "No confirmed ORB breakout"
-        )
+
+        "universe_available": len(universe),
+
+        "stocks_scanned": len(universe),
+
+        "signals_found": len(results),
+
+        "top5": results[:TOP_N],
+
+        "errors": errors[:5],
+
+        "live_trading": False,
+
+        "paper_trading": True,
+
+        "risk_per_trade": RISK_PER_TRADE,
+
+        "daily_loss_limit": DAILY_LOSS_LIMIT
+
     }
 
 
-# ==================================================
-# BACKTESTING ENGINE
-# ==================================================
-
-def simulate_day(symbol, df, trading_date):
-
-    orb = calculate_orb(
-        df,
-        trading_date
-    )
-
-    if orb is None:
-        return None
-
-    candles = orb["after_opening"]
-
-    entry_signal = None
-
-    for timestamp, candle in candles.iterrows():
-
-        price = float(candle["Close"])
-
-        if price > orb["orb_high"]:
-
-            entry_signal = {
-                "direction": "BUY",
-                "entry": price,
-                "stop": orb["orb_low"]
-            }
-
-            break
-
-        if price < orb["orb_low"]:
-
-            entry_signal = {
-                "direction": "SELL",
-                "entry": price,
-                "stop": orb["orb_high"]
-            }
-
-            break
-
-    if entry_signal is None:
-        return None
-
-    direction = entry_signal["direction"]
-
-    entry = entry_signal["entry"]
-
-    stop = entry_signal["stop"]
-
-    risk_points = abs(entry - stop)
-
-    if risk_points <= 0:
-        return None
-
-    quantity = math.floor(
-        RISK_PER_TRADE / risk_points
-    )
-
-    if quantity < 1:
-        return None
-
-    target = (
-        entry + risk_points * REWARD_RATIO
-        if direction == "BUY"
-        else entry - risk_points * REWARD_RATIO
-    )
-
-    pnl = 0.0
-
-    exit_price = float(
-        candles.iloc[-1]["Close"]
-    )
-
-    exit_reason = "MARKET_CLOSE"
-
-    for _, candle in candles.iterrows():
-
-        high = float(candle["High"])
-        low = float(candle["Low"])
-
-        if direction == "BUY":
-
-            # Conservative: if both hit in one candle,
-            # assume stop loss occurred first.
-            if low <= stop:
-
-                exit_price = stop
-                exit_reason = "STOP_LOSS"
-                break
-
-            if high >= target:
-
-                exit_price = target
-                exit_reason = "TARGET"
-                break
-
-        else:
-
-            if high >= stop:
-
-                exit_price = stop
-                exit_reason = "STOP_LOSS"
-                break
-
-            if low <= target:
-
-                exit_price = target
-                exit_reason = "TARGET"
-                break
-
-    if direction == "BUY":
-
-        pnl = (
-            exit_price - entry
-        ) * quantity
-
-    else:
-
-        pnl = (
-            entry - exit_price
-        ) * quantity
-
-    return {
-        "symbol": symbol,
-        "date": str(trading_date),
-        "direction": direction,
-        "entry": round(entry, 2),
-        "exit": round(exit_price, 2),
-        "quantity": quantity,
-        "pnl": round(pnl, 2),
-        "exit_reason": exit_reason
-    }
-
-
-def backtest_orb(days=30):
-
-    universe = get_stock_universe()
-
-    trades = []
-
-    errors = []
-
-    cutoff = (
-        datetime.now(IST).date()
-        - timedelta(days=days)
-    )
-
-    for symbol in universe["available"]:
-
-        df = fetch_stock_data(symbol)
-
-        if df is None:
-            errors.append(symbol)
-            continue
-
-        dates = sorted(set(
-            date
-            for date in df.index.date
-            if date >= cutoff
-        ))
-
-        for trading_date in dates:
-
-            try:
-
-                trade = simulate_day(
-                    symbol,
-                    df,
-                    trading_date
-                )
-
-                if trade:
-                    trades.append(trade)
-
-            except Exception as exc:
-
-                logger.warning(
-                    "Backtest error %s: %s",
-                    symbol,
-                    exc
-                )
-
-    trades.sort(
-        key=lambda x: (
-            x["date"],
-            x["symbol"]
-        )
-    )
-
-    total = len(trades)
-
-    wins = [
-        t for t in trades
-        if t["pnl"] > 0
-    ]
-
-    losses = [
-        t for t in trades
-        if t["pnl"] < 0
-    ]
-
-    net_profit = sum(
-        t["pnl"]
-        for t in trades
-    )
-
-    win_rate = (
-        len(wins) / total * 100
-        if total else 0
-    )
-
-    gross_profit = sum(
-        t["pnl"]
-        for t in wins
-    )
-
-    gross_loss = abs(sum(
-        t["pnl"]
-        for t in losses
-    ))
-
-    profit_factor = (
-        gross_profit / gross_loss
-        if gross_loss > 0
-        else None
-    )
-
-    return {
-        "strategy": "ORB 09:15-09:25",
-        "requested_days": days,
-        "actual_data_days": len(set(
-            t["date"] for t in trades
-        )),
-        "total_trades": total,
-        "winning_trades": len(wins),
-        "losing_trades": len(losses),
-        "win_rate_percent": round(win_rate, 2),
-        "net_profit": round(net_profit, 2),
-        "profit_factor": (
-            round(profit_factor, 2)
-            if profit_factor is not None
-            else None
-        ),
-        "trades": trades,
-        "data_errors": errors,
-        "paper_only": True
-    }
-
-
-# ==================================================
-# PAPER TRADING
-# ==================================================
+# ==========================================
+# PAPER TRADE
+# ==========================================
 
 def paper_trade_scan():
 
-    result = scan_orb()
+    reset_paper_if_new_day()
 
-    signals = result["top5"]
+    scan = scan_top5()
 
-    orders = []
+    with _paper_lock:
 
-    for signal in signals:
+        if _paper["daily_pnl"] <= -DAILY_LOSS_LIMIT:
 
-        orders.append({
-            "symbol": signal["symbol"],
-            "side": signal["direction"],
-            "entry": signal["entry"],
-            "stop_loss": signal["stop_loss"],
-            "target": signal["target"],
-            "quantity": signal["quantity"],
-            "risk": signal["risk_amount"],
-            "mode": "SIMULATED",
-            "order_placed": False
-        })
+            return {
+                "status": "blocked",
+                "reason": "Daily loss limit reached",
+                "daily_pnl": _paper["daily_pnl"]
+            }
 
-    return {
-        "mode": "PAPER TRADING",
-        "live_trading": False,
-        "daily_loss_limit": DAILY_LOSS_LIMIT,
-        "risk_per_trade": RISK_PER_TRADE,
-        "simulated_orders": orders,
-        "orders_count": len(orders),
-        "note": (
-            "Signals only. No broker orders are placed. "
-            "Daily P&L persistence and loss lock "
-            "require the next paper ledger integration."
+        open_trades = [
+            t for t in _paper["trades"]
+            if t["status"] == "OPEN"
+        ]
+
+        if len(open_trades) >= MAX_OPEN_TRADES:
+
+            return {
+                "status": "blocked",
+                "reason": "Maximum open trades reached"
+            }
+
+        if len(_paper["trades"]) >= MAX_DAILY_TRADES:
+
+            return {
+                "status": "blocked",
+                "reason": "Maximum daily trades reached"
+            }
+
+        added = []
+
+        for signal in scan["top5"]:
+
+            if len(open_trades) >= MAX_OPEN_TRADES:
+                break
+
+            if len(_paper["trades"]) >= MAX_DAILY_TRADES:
+                break
+
+            if any(
+                t["symbol"] == signal["symbol"]
+                and t["status"] == "OPEN"
+                for t in _paper["trades"]
+            ):
+                continue
+
+            trade = {
+
+                "symbol": signal["symbol"],
+
+                "entry": signal["price"],
+
+                "stop_loss": signal["stop_loss"],
+
+                "target": signal["target"],
+
+                "quantity": signal["quantity"],
+
+                "risk": signal["risk"],
+
+                "status": "OPEN",
+
+                "entry_time": datetime.now().isoformat(),
+
+                "pnl": 0.0
+
+            }
+
+            _paper["trades"].append(trade)
+
+            open_trades.append(trade)
+
+            added.append(trade.copy())
+
+        return {
+
+            "status": "success",
+
+            "paper_trades_added": added,
+
+            "open_trades": len(open_trades),
+
+            "daily_pnl": _paper["daily_pnl"],
+
+            "live_trading": False
+
+        }
+
+
+# ==========================================
+# PAPER TRADE EXIT
+# ==========================================
+
+def close_paper_trade(symbol, exit_price):
+
+    reset_paper_if_new_day()
+
+    with _paper_lock:
+
+        for trade in _paper["trades"]:
+
+            if (
+                trade["symbol"] == symbol.upper()
+                and trade["status"] == "OPEN"
+            ):
+
+                pnl = (
+                    float(exit_price) - trade["entry"]
+                ) * trade["quantity"]
+
+                if _paper["daily_pnl"] + pnl < -DAILY_LOSS_LIMIT:
+                    return {
+                        "status": "blocked",
+                        "reason": "Daily loss limit protection"
+                    }
+
+                trade["exit"] = float(exit_price)
+
+                trade["pnl"] = round(pnl, 2)
+
+                trade["status"] = "CLOSED"
+
+                trade["exit_time"] = datetime.now().isoformat()
+
+                _paper["daily_pnl"] += pnl
+
+                return {
+                    "status": "success",
+                    "trade": trade.copy(),
+                    "daily_pnl": round(_paper["daily_pnl"], 2)
+                }
+
+        return {
+            "status": "not_found",
+            "symbol": symbol
+        }
+
+
+# ==========================================
+# PAPER STATUS
+# ==========================================
+
+def paper_status():
+
+    reset_paper_if_new_day()
+
+    with _paper_lock:
+
+        return {
+            "date": _paper["date"],
+            "trades": list(_paper["trades"]),
+            "daily_pnl": round(_paper["daily_pnl"], 2),
+            "daily_loss_limit": DAILY_LOSS_LIMIT,
+            "risk_per_trade": RISK_PER_TRADE,
+            "live_trading": False
+        }
+
+
+# ==========================================
+# ORB BACKTEST
+# ==========================================
+
+def backtest_orb(symbol):
+
+    try:
+
+        df = angel_data.get_history(
+            symbol,
+            market="CASH"
         )
-    }
+
+        if df is None or len(df) < 30:
+            return {
+                "status": "error",
+                "reason": "Insufficient candle data"
+            }
+
+        df = add_indicators(df)
+
+        trades = []
+
+        for date in sorted(set(df.index.date)):
+
+            day = df[
+                df.index.date == date
+            ]
+
+            morning = day[
+                (day.index.time >= ORB_START) &
+                (day.index.time < ORB_END)
+            ]
+
+            if len(morning) < 2:
+                continue
+
+            orb_high = float(morning["High"].max())
+
+            orb_low = float(morning["Low"].min())
+
+            after = day[
+                day.index.time >= ORB_END
+            ]
+
+            for _, candle in after.iterrows():
+
+                price = float(candle["Close"])
+
+                if (
+                    price > orb_high
+                    and candle["EMA9"] > candle["EMA21"]
+                    and candle["Close"] > candle["VWAP"]
+                    and candle["VOLUME_RATIO"] >= MIN_VOLUME_RATIO
+                ):
+
+                    atr = float(candle["ATR"])
+
+                    if not math.isfinite(atr) or atr <= 0:
+                        break
+
+                    distance = max(
+                        atr,
+                        price * 0.002
+                    )
+
+                    quantity = int(
+                        RISK_PER_TRADE / distance
+                    )
+
+                    if quantity < 1:
+                        break
+
+                    entry = price
+
+                    sl = entry - distance
+
+                    target = entry + distance * 2
+
+                    # Next candles only; avoid using
+                    # the entry candle for exit.
+                    future = after[
+                        after.index > candle.name
+                    ]
+
+                    exit_price = None
+                    outcome = "OPEN"
+
+                    for _, future_candle in future.iterrows():
+
+                        if future_candle["Low"] <= sl:
+
+                            exit_price = sl
+                            outcome = "STOP_LOSS"
+                            break
+
+                        if future_candle["High"] >= target:
+
+                            exit_price = target
+                            outcome = "TARGET"
+                            break
+
+                    if exit_price is None:
+
+                        if len(future):
+
+                            exit_price = float(
+                                future.iloc[-1]["Close"]
+                            )
+
+                            outcome = "DAY_END"
+
+                        else:
+
+                            exit_price = entry
+                            outcome = "NO_FOLLOWUP"
+
+                    pnl = (
+                        exit_price - entry
+                    ) * quantity
+
+                    trades.append({
+
+                        "date": str(date),
+
+                        "entry": round(entry, 2),
+
+                        "exit": round(exit_price, 2),
+
+                        "quantity": quantity,
+
+                        "pnl": round(pnl, 2),
+
+                        "outcome": outcome
+
+                    })
+
+                    # One trade per stock per day.
+                    break
+
+        total = len(trades)
+
+        wins = sum(
+            1 for t in trades if t["pnl"] > 0
+        )
+
+        total_pnl = sum(
+            t["pnl"] for t in trades
+        )
+
+        return {
+
+            "status": "success",
+
+            "symbol": symbol,
+
+            "total_trades": total,
+
+            "winning_trades": wins,
+
+            "losing_trades": total - wins,
+
+            "win_rate": round(
+                wins / total * 100, 2
+            ) if total else 0,
+
+            "net_pnl": round(total_pnl, 2),
+
+            "trades": trades
+
+        }
+
+    except Exception as exc:
+
+        return {
+            "status": "error",
+            "symbol": symbol,
+            "reason": str(exc)[:200]
+        }
 
 
-# ==================================================
-# MODULE STATUS
-# ==================================================
+# ==========================================
+# BACKTEST ALL AVAILABLE STOCKS
+# ==========================================
 
-def agent_status():
+def backtest_all():
 
     universe = get_stock_universe()
 
+    results = []
+
+    for symbol in universe:
+
+        result = backtest_orb(symbol)
+
+        if result.get("status") == "success":
+            results.append(result)
+
+    results.sort(
+        key=lambda x: x["net_pnl"],
+        reverse=True
+    )
+
     return {
-        "app": APP_NAME,
-        "version": VERSION,
-        "universe_size": len(universe["universe"]),
-        "supported_stocks": len(universe["available"]),
-        "risk_per_trade": RISK_PER_TRADE,
-        "daily_loss_limit": DAILY_LOSS_LIMIT,
-        "paper_trading": PAPER_TRADING,
-        "live_trading": LIVE_TRADING,
-        "external_sources": external_source_status()
+
+        "status": "success",
+
+        "stocks_tested": len(results),
+
+        "results": results,
+
+        "live_trading": False
+
     }
